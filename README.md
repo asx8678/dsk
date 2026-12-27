@@ -73,7 +73,7 @@ One command, typed like any other slash command, with a word after it for all bu
 
 | You type | What it does |
 |---|---|
-| `/dsk` | Opens the list of jobs: this session's jobs from the last day (running, waiting for you, finished) with their cost, and what runs in other sessions. `[ diff ]` and `[ turns ]` on a job open its whole diff or each of its turns |
+| `/dsk` | Opens the list of jobs: this session’s running jobs and those active in the past 24 hours, with worker and reviewer costs combined, and what runs in other sessions. `[ diff ]` and `[ turns ]` on a job open its whole diff or each of its turns |
 | `/dsk enable` | Turns delegation and the job display on: Claude hands work to dsk, running jobs show above the prompt, and `/dsk` lists them. It stays on in every session you start afterwards |
 | `/dsk disable` | Turns both off: Claude does the work itself, and new dsk runs are refused. A `dsk run`, `answer` or `continue` from Claude, and a `reject` that sends defects back, are not run; jobs that are running finish, and `dsk show`, `accept` and `reject --drop` still work on the jobs there are. Nothing is shown. It stays off in every session you start afterwards, until `/dsk enable` |
 | `/dsk update` | Fetches the newest dsk from this repository and installs it, then says which version you had and which you have now. Restart Claude Code, or run `/reload-plugins`, to load it |
@@ -96,7 +96,7 @@ One command, typed like any other slash command, with a word after it for all bu
 A provider is an API that serves a DeepSeek model: DeepSeek's own (`official`), or any OpenAI-compatible endpoint you add (a custom provider). `/dsk config` lists them in the order a run tries them, each with its model, its endpoint and whether its key is set. It looks roughly like this:
 
 ```
-dsk 0.13.1 · settings
+dsk 0.13.2 · settings
   Delegation   ● on  Claude hands the hands-on work to dsk
   Job display  ● on  running jobs show above the prompt, /dsk lists them
   Route order  your priority  providers are tried as numbered below
@@ -186,7 +186,7 @@ Every command prints a short plain-text report on stdout. `--verbose` adds one l
 
 | Status | Meaning | Exit code |
 |---|---|---|
-| `review` | files changed, or written at a path git ignores; checks passed, waiting for accept or reject | 0 |
+| `review` | changes await a decision. Inspect `--review` and rerun any stale checks before accepting | 0 |
 | `done` | no file changed and none written at a path git ignores: a read-only answer, or a writable run that found nothing to change; the answer is in the report | 0 |
 | `question` | the worker called `ask()` | 2 |
 | `stuck` | same reply three times, three replies in a row that showed nothing new, or three failing turns in a row | 3 |
@@ -200,7 +200,7 @@ Every command prints a short plain-text report on stdout. `--verbose` adds one l
 </picture>
 </p>
 
-A stop is not the end of a session. `answer` and `reject ID "defects"` send it back to work, and `continue` gives it the next task; each time the worker keeps its context.
+Use `answer` for a question and `reject ID "defects"` for a correction. After `done` or `accepted`, `continue` starts the next task with the same context. For `error`, inspect any partial work and use `reject ID --drop` to clean up. In-place drops refuse to reverse a file that also changed outside worker turns.
 
 `summary`, `answer`, `notes` and `question` are the worker's claims. Every other line is measured by `dsk`.
 
@@ -345,13 +345,18 @@ What is known not to work yet: [docs/limits.md](docs/limits.md).
 ## Tests
 
 ```
+npm ci                                    # install development tools
 npm run check                             # TypeScript 7 type-checks the sources; every async call is awaited
 npm run build                             # compiles them into skill/scripts/dist/, which start.mjs runs while it is fresh
 bun run prove                             # gdp-wired proves the laws of the stop rules, the scope gate, the lifecycle and retries
-python3 -m unittest discover -s tests     # 128 tests against a scripted API server and temp git repositories
+python3 -m unittest discover -s tests     # offline cases with a scripted API and temporary Git repositories
+claude plugin test skill                  # display components and CLI report cards
+claude plugin validate ./skill --profile directory  # local directory checks
 python3 tests/live.py --table             # real toy tasks on the real providers; costs a few cents
 sh tests/install_test.sh                  # install.sh against a throwaway home folder, without the network
 ```
+
+CI tests Node 22.18 on Linux and Node 24 on macOS with Python 3.13. It compares a fresh compile with the shipped JavaScript and checks the TypeScript fallback on Linux.
 
 `../trials` holds a harness that plays the lead on realistic small projects and grades the result with held-out tests and mutants, the session logs it collected, and `FINDINGS.md`.
 
@@ -364,3 +369,7 @@ sh tests/install_test.sh                  # install.sh against a throwaway home 
 - [docs/build-notes.md](docs/build-notes.md): what differs from the build prompt, and what was measured on the way.
 - [docs/limits.md](docs/limits.md): known limits, and what is left for later.
 - [assets/build.py](assets/build.py): writes this page's images, in a light and a dark theme, and [assets/check.py](assets/check.py) measures them: a text that leaves its card, two that overlap, a line through one. From a checkout, open `assets/preview.html` in a browser to see them all move, on both backgrounds.
+
+## License
+
+[MIT](LICENSE)

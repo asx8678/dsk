@@ -189,6 +189,42 @@ cmp -s "$home/.local/bin/dsk" "$home/foreign" || fail "the hook rewrote a dsk co
 ln -sf "$home/foreign" "$home/.local/bin/dsk"
 hook
 [ "$(readlink "$home/.local/bin/dsk")" = "$home/foreign" ] || fail "the hook replaced a link to a dsk command that install.sh did not write"
+rm "$home/.local/bin/dsk"
 cp "$home/current" "$home/.local/bin/dsk"
+
+# 13. Removing the development link needs neither Claude Code nor the runtimes.
+mkdir "$home/offline"
+for tool in dirname grep readlink rm; do ln -s "$(command -v "$tool")" "$home/offline/$tool"; done
+PATH="$home/offline" install_dsk --uninstall
+no_dev_link "--uninstall without claude"
+[ ! -e "$home/.local/bin/dsk" ] || fail "--uninstall without claude left its launcher"
+[ -f "$checkout/skill/.claude-plugin/plugin.json" ] || fail "--uninstall removed the checkout"
+
+# 14. Neither installing nor uninstalling takes over another skill's link, including a broken one.
+ln -s "$home/other/scripts/dsk.py" "$home/.local/bin/dsk"
+for aim in "$home/project" "$home/nowhere"; do
+    ln -s "$aim" "$home/.claude/skills/dsk"
+    install_status --dev
+    [ "$status" != 0 ] || fail "--dev accepted an unrelated skill link"
+    install_dsk --uninstall
+    [ "$(readlink "$home/.claude/skills/dsk")" = "$aim" ] || fail "--uninstall removed the unrelated skill link to $aim"
+    [ -L "$home/.local/bin/dsk" ] || fail "--uninstall removed an unrelated scripts/dsk.py link"
+    rm "$home/.claude/skills/dsk"
+done
+rm "$home/.local/bin/dsk"
+
+# 15. If Claude fails to remove a registered plugin or marketplace, keep the launcher for a retry.
+ids | grep -q '"id": "dsk@asx8678"' || fail "--uninstall removed the project installation"
+( cd "$project" && HOME="$home" claude plugin uninstall dsk@asx8678 --scope project ) >"$log" 2>&1 || fail "could not remove the project's test installation"
+install_dsk --local
+for action in uninstall remove; do
+    printf '#!/bin/sh\nfor arg in "$@"; do [ "$arg" != "%s" ] || exit 1; done\nexec "%s" "$@"\n' "$action" "$real" >"$home/fakebin/claude"
+    PATH="$home/fakebin:$saved_path" install_status --uninstall
+    [ "$status" != 0 ] || fail "--uninstall reported success when claude failed to $action"
+    grep -q "could not $action" "$log" || fail "--uninstall did not report the failed $action"
+    [ -x "$home/.local/bin/dsk" ] || fail "--uninstall removed the launcher after a failed $action"
+done
+install_dsk --uninstall
+install_dsk --uninstall  # already gone is still success
 
 echo "install_test: ok"
