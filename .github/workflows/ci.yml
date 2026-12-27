@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '22.18.0'
+          - os: macos-latest
+            node: '24'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci
+      - run: npm run check
+      - name: Compare a fresh compile with the shipped JavaScript
+        run: |
+          node_modules/.bin/tsc -p skill/scripts/tsconfig.build.json --outDir "$RUNNER_TEMP/dsk-build"
+          diff -ru -x BUILD skill/scripts/dist "$RUNNER_TEMP/dsk-build"
+      - name: Install Claude Code for the CLI and display tests
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.358
+          echo "$RUNNER_TEMP/claude/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: python3 -m unittest discover -s tests
+      - name: Test the TypeScript fallback
+        if: runner.os == 'Linux'
+        run: DSK_CMD="node skill/scripts/dsk.ts" python3 -m unittest discover -s tests -p test_regressions.py
+      - run: python3 assets/check.py
+      - name: Validate and test the plugin in a temporary home
+        if: runner.os == 'Linux'
+        run: |
+          export HOME="$(mktemp -d)"
+          claude plugin validate .
+          claude plugin validate ./skill --profile directory
+          claude plugin test skill
+          sh tests/install_test.sh
+      - uses: oven-sh/setup-bun@v2
+        if: runner.os == 'Linux'
+      - run: bun run prove
+        if: runner.os == 'Linux'
