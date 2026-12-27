@@ -67,16 +67,18 @@ export function denyList(builtIn, user) {
 export function config() {
     const cfg = JSON.parse(JSON.stringify(DEFAULTS));
     const opts = plugin();
-    if (truthy(get(opts, 'custom_base_url')) && truthy(get(opts, 'custom_model'))) { // the plugin's `custom`: any OpenAI-compatible endpoint
+    // A partial custom setup still selects custom. Its optional DeepSeek key is for search alone.
+    const custom = get(opts, 'provider') === 'custom';
+    if (custom || (truthy(get(opts, 'custom_base_url')) && truthy(get(opts, 'custom_model')))) {
         defineKey(item(cfg, 'profiles'), 'custom', {
-            base_url: get(opts, 'custom_base_url'),
+            base_url: get(opts, 'custom_base_url') || '',
             key_env: 'DSK_CUSTOM_API_KEY',
-            model: get(opts, 'custom_model'),
+            model: get(opts, 'custom_model') || '',
             compact_at: 24000,
             extra: {},
         });
-        if (get(opts, 'provider') === 'custom')
-            cfg.route = ['custom']; // every run goes to the custom endpoint; a DeepSeek key serves web search only
+        if (custom)
+            cfg.route = ['custom'];
     }
     const file = path.join(xdg('XDG_CONFIG_HOME', '~/.config'), 'config.json');
     if (fs.existsSync(file)) {
@@ -149,8 +151,15 @@ export function secret(name) {
     const value = optionKey === null ? '' : get(opts, String(optionKey), '');
     return truthy(value) ? value : '';
 }
-/** The block's key, or Fail when no place holds one. */
+/** Missing endpoint fields after the user's config has had a chance to complete the plugin's profile. */
+export function missingEndpoint(profile) {
+    return [!profile.base_url?.trim() && 'endpoint URL', !profile.model?.trim() && 'model name'].filter(Boolean).join(', ');
+}
+/** The profile's key, or Fail before a request can go to an incomplete endpoint. */
 export function apiKey(block) {
+    const missing = missingEndpoint(block);
+    if (missing)
+        throw new Fail(`provider using ${block.key_env} still needs its ${missing}`);
     const key = secret(item(block, 'key_env'));
     if (!truthy(key)) {
         throw new Fail(`${item(block, 'key_env')} is not set. In Claude Code, run /plugin configure ${plugin('id')} and ${SETUP}; or export it in ~/.config/dsk/env`);
@@ -168,15 +177,16 @@ export function searchKey(cfg) {
 }
 /** (Whether the first provider on the route has its key, and what stands in the way or which provider it is.) */
 export function setup(cfg) {
-    const opts = plugin(), first = item(cfg, 'route')[0];
-    const profile = get(get(cfg, 'profiles', {}), first, {});
-    if (truthy(secret(get(profile, 'key_env', '') ?? '')))
-        return [true, `${first} · ${item(profile, 'base_url')} · ${item(profile, 'model')}`];
-    const need = [['custom_base_url', 'endpoint URL'], ['custom_model', 'model name'], ['custom_api_key', 'API key']]
-        .filter(([field]) => !truthy(get(opts, field))).map(([, label]) => label);
-    if (get(opts, 'provider') === 'custom' && need.length)
-        return [false, 'provider custom still needs its ' + need.join(', ')];
-    const key = get(profile, 'key_env', first);
+    const first = cfg.route[0], profile = get(cfg.profiles, first);
+    if (!profile)
+        return [false, `unknown profile ${first}`];
+    const key = profile.key_env, set = Boolean(secret(key));
+    const missing = missingEndpoint(profile);
+    if (missing || (!set && key === 'DSK_CUSTOM_API_KEY')) {
+        return [false, `provider ${first} still needs its ` + [missing, !set && 'API key'].filter(Boolean).join(', ')];
+    }
+    if (set)
+        return [true, `${first} · ${profile.base_url} · ${profile.model}`];
     return [false, key === 'DEEPSEEK_API_KEY' ? 'it has no DeepSeek API key' : `${key} is not set`];
 }
 /** (The slot file prefix, the limit) of profile `name`. Profiles that reach the same endpoint with the same key

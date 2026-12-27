@@ -46,16 +46,25 @@ const LABELS = [
   'question',
   'error',
   'why',
+  'sandbox',
   'notes',
   'answer',
   'summary',
   'open',
   'checks',
+  'caution',
+  'recheck',
+  'review',
+  'finding',
   'scope',
+  'mixed',
+  'late',
   'changed',
   'ignored',
   'sources',
   'cache',
+  'spent',
+  'last',
   'context',
   'next',
 ]
@@ -233,6 +242,9 @@ const money = (dollars: number) => `$${dollars.toFixed(dollars < 0.01 ? 4 : 2)}`
 const turnOf = (job: Job) =>
   Math.min(job.max_turns, job.turn + (job.status === 'running' ? 1 : 0))
 
+// A continued session may have been idle for days before this round started.
+const started = (job: Job) => job.round_started ?? job.created
+
 const isMine = (job: Job, me: string, cwd: string) =>
   job.owner === ''
     ? cwd === job.root || cwd.startsWith(`${job.root}/`)
@@ -337,22 +349,21 @@ const jobFor = (
   // A run names no id until it reports: tell it by its brief, which the command holds.
   const wanted = flat(command)
   const since = startedAt === undefined ? 0 : startedAt / 1000 - 2
-  const fresh = jobs.filter(job => job.created >= since)
+  const fresh = jobs.filter(job => isMine(job, me, cwd) && job.created >= since)
   const named = fresh.filter(
     job => flat(job.brief).length >= 8 && wanted.includes(flat(job.brief)),
   )
 
-  if (startedAt === undefined) {
+  if (named.length === 1) {
     return named[0]
   }
 
-  // Jobs come newest first: the one this call made is the oldest made since it began.
-  // A brief the command does not hold (--brief FILE) leaves only the time to go by.
-  const near = fresh.filter(
-    job => job.created <= startedAt / 1000 + 20 && isMine(job, me, cwd),
-  )
+  // A brief the command does not hold (--brief FILE) leaves only the time to go by. Wait for the
+  // report's id when more than one job fits, or a quoted brief belongs to none of our jobs.
+  if (startedAt === undefined || named.length > 1 || flat(call.said).length >= 8) return undefined
+  const near = fresh.filter(job => job.created <= startedAt / 1000 + 20)
 
-  return (named.length > 0 ? named : near).at(-1)
+  return near.length === 1 ? near[0] : undefined
 }
 
 /**
@@ -425,8 +436,12 @@ const filesOf = (diff: string, budget: number) => {
 
   for (const part of diff.split(/^(?=diff --git )/m)) {
     const lines = part.split('\n')
+    // Git quotes paths with tabs or other unusual bytes. Keep its printable escapes on one row.
+    // Only the header can name the file: a patch may itself add a line starting with "++ b/".
+    const header = part.split('\n@@', 1)[0] ?? ''
     const path =
-      /^\+\+\+ b\/(.+)$/m.exec(part)?.[1] ?? /^diff --git a\/(.+?) b\//.exec(part)?.[1]
+      /^\+\+\+ "b\/(.+)"$/m.exec(header)?.[1] ?? /^\+\+\+ b\/([^\t\n]+)\t?$/m.exec(header)?.[1] ??
+      /^diff --git "a\/(.+?)" "b\//.exec(header)?.[1] ?? /^diff --git a\/(.+?) b\//.exec(header)?.[1]
 
     if (path === undefined) {
       continue
@@ -511,7 +526,7 @@ const detail = (Text: Kit['Text'], job: Job, at: number, tail: string) => {
   return (
     <Text>
       <Text color={tone}>{`${MARK[job.status] ?? '⏺'} ${WORD[job.status] ?? job.status}`}</Text>
-      <Text dimColor>{` · ${turns} · ${elapsed(job.active - job.created)}${tokens}`}</Text>
+      <Text dimColor>{` · ${turns} · ${elapsed(job.active - started(job))}${tokens}`}</Text>
       {cached}
       <Text dimColor>{tail}</Text>
     </Text>
@@ -680,7 +695,11 @@ const card = (kit: Kit, report: Report) => {
       .map(label => `${label}: ${cut(field(label).replace(/\s+/g, ' '), 240)}`)
   // What the lead asked for, on a review packet; and after the worker's words, what stands in the way.
   const asked = noted(['brief', 'allow', 'where'])
-  const notes = noted(['why', 'open', 'notes', 'sources', 'cache', 'context'])
+  const notes = noted(['why', 'open', 'notes', 'sources', 'cache', 'spent', 'last', 'context'])
+  // A packet may have several findings or late edits. Keep each one in its original order.
+  const warnings = report.fields.filter(([name]) =>
+    ['sandbox', 'caution', 'recheck', 'review', 'finding', 'scope', 'mixed', 'late', 'ignored'].includes(name),
+  )
 
   return (
     <Box flexDirection="column">
@@ -715,6 +734,9 @@ const card = (kit: Kit, report: Report) => {
         {notes.map(note => (
           <Text dimColor>{note}</Text>
         ))}
+        {checks.length === 0 && field('checks') !== '' && (
+          <Text color="warning">{`checks: ${field('checks')}`}</Text>
+        )}
         {checks.map(check => (
           <Text wrap="truncate-end">
             <Text color={check[2] === '0' ? 'success' : 'error'}>
@@ -743,13 +765,9 @@ const card = (kit: Kit, report: Report) => {
         {report.diff === '' && changed.length > 8 && (
           <Text dimColor>{`… and ${changed.length - 8} more files`}</Text>
         )}
-        {field('scope') !== '' && (
-          <Text color="warning">{cut(`scope: ${field('scope')}`, 240)}</Text>
-        )}
-        {/* Files the worker wrote that git ignores are in no diff, so the card has to name them. */}
-        {field('ignored') !== '' && (
-          <Text color="warning">{cut(`ignored: ${field('ignored')}`, 240)}</Text>
-        )}
+        {warnings.map(([name, text]) => (
+          <Text color="warning">{`${name}: ${text.trim()}`}</Text>
+        ))}
         {report.diff !== '' && diffRows(kit, report.diff, CARD_LINES)}
         {report.more !== '' && <Text dimColor>{report.more}</Text>}
         {field('next') !== '' && (
@@ -1899,7 +1917,7 @@ export const register: Register = on => {
 
     const { Box, Text } = $.ui.resolve(e)
     const took =
-      job.status === 'running' ? ` · ${elapsed(now.at / 1000 - job.created)}` : ''
+      job.status === 'running' ? ` · ${elapsed(now.at / 1000 - started(job))}` : ''
     // In the phone app a framed row is a card, drawn without a tap.
     const frame = e.surface === 'mobile' ? { borderStyle: 'round' } : {}
 
@@ -1968,7 +1986,7 @@ export const register: Register = on => {
     const room = Math.max(1, Math.min(BAND_JOBS, Math.floor((e.props.maxRows - 2) / 2)))
     const shown = live.slice(0, room)
     const more = live.length - shown.length
-    const oldest = Math.min(...live.map(job => job.created))
+    const oldest = Math.min(...live.map(started))
 
     return (
       <Box flexDirection="column">
@@ -2080,7 +2098,7 @@ export const register: Register = on => {
     )
     // A running job: where it runs and for how long, its figures, then what it does.
     const live = (job: Job, where: string) => ({
-      about: ` · ${job.profile} · ${elapsed(now.at / 1000 - job.created)}${where}`,
+      about: ` · ${job.profile} · ${elapsed(now.at / 1000 - started(job))}${where}`,
       under: [
         detail(Text, job, now.at, cost(job)),
         ...(doing(job) === '' ? [] : [<Text dimColor>{doing(job).slice(3)}</Text>]),

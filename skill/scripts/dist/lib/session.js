@@ -21,7 +21,7 @@ export class Session {
     lockHandle = null;
     /** dsk.py's `_tree`: this process's lock on the working tree, for a run in place. */
     treeLock = null;
-    constructor(sid = null) {
+    constructor(sid = null, access = 'read') {
         const fresh = sid === null;
         // Four hex characters while a free one is easy to find. After eight taken in a row most of the 65,536 are, so
         // the id grows to six characters, and then to eight: a state folder nobody prunes cannot run out of names.
@@ -41,17 +41,40 @@ export class Session {
         this.dir = path.join(STATE, sid);
         this.path = path.join(this.dir, 'log.jsonl');
         if (!fresh) {
-            let text;
+            // A writer must see the state left by the last lock holder, even if it just finished.
+            if (access === 'resume') {
+                if (!fs.existsSync(this.path))
+                    throw new Fail(`no session ${sid}`);
+                this.lock();
+            }
+            let data;
             try {
-                text = fs.readFileSync(this.path, 'utf8');
+                data = fs.readFileSync(this.path);
             }
             catch {
                 throw new Fail(`no session ${sid}`);
             }
-            // A line torn by a crash has no newline: skip it.
-            const lines = text.split('\n');
-            lines.pop();
-            this.recs = lines.map((line) => JSON.parse(line));
+            // A crash can split a UTF-8 character. Find the last complete record in bytes.
+            const end = data.lastIndexOf(10) + 1;
+            if (end) {
+                try {
+                    this.recs = data.toString('utf8', 0, end - 1).split('\n').map((line) => JSON.parse(line));
+                    if (this.recs.some((r) => typeof r?.t !== 'string'))
+                        throw new Error('missing record type');
+                }
+                catch {
+                    throw new Fail(`session ${sid} has a malformed record in ${this.path}`);
+                }
+            }
+            if (access === 'resume') {
+                if (!this.last('state'))
+                    throw new Fail(`session ${sid} has no complete state`);
+                if (end < data.length) {
+                    // Keep the fragment before removing it. Readers never change a log.
+                    fs.writeFileSync(`${this.path}.partial-${tokenHex(6)}`, data.subarray(end), { flag: 'wx', mode: 0o600 });
+                    fs.truncateSync(this.path, end);
+                }
+            }
         }
     }
     /** Append a record of kind `t`. `at` goes last, so it replaces the `at` a close() copies in. */

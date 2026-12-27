@@ -111,6 +111,12 @@ class FakeAPI:
                 pass
 
             def do_POST(self):
+                try:
+                    self.respond()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # A deadline can disconnect the client before the delayed reply.
+
+            def respond(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 api.requests.append({"path": self.path, "raw": raw, "key": self.headers["Authorization"],
                                      "headers": {k.lower(): v for k, v in self.headers.items()}})

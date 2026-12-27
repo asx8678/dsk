@@ -91,7 +91,7 @@ function timeoutError(): Error {
 }
 
 /** One HTTP POST, resolved with the response as soon as its headers arrive; `off` releases the signal handler. */
-function request(url: string, payload: string, headers: Record<string, any>, timeoutMs: number): Promise<{ status: number; res: any; off: () => void }> {
+function request(url: string, payload: string, headers: Record<string, any>, timeoutMs: number, signal?: AbortSignal): Promise<{ status: number; res: any; off: () => void }> {
   return new Promise((resolve, reject) => {
     const target = new URL(url)
     // Loaded here, not at the top: only a command that talks to a provider needs them, and an ESM import of
@@ -102,7 +102,7 @@ function request(url: string, payload: string, headers: Record<string, any>, tim
     // The `timeout` option, not req.setTimeout(): it is set on the socket before it connects, so a connection that
     // never opens fails after the same time a silent one does, as Python's socket timeout did. setTimeout() starts
     // only once the socket has connected, and a blackholed address then waited for the system's own limit.
-    const req = mod.request(target, { method: 'POST', headers, timeout: timeoutMs }, (res: any) => {
+    const req = mod.request(target, { method: 'POST', headers, timeout: timeoutMs, signal }, (res: any) => {
       response = res
       res.timedOut = false
       resolve({ status: res.statusCode || 0, res, off: () => off() })
@@ -139,6 +139,11 @@ function errorText(error: any): string {
   return name === 'URLError' ? `${name}: <urlopen error ${message}>` : `${name}: ${message}`
 }
 
+/** A deadline before the first event, or during a JSON reply, is the same cut as one mid-stream. */
+function timedOutReply(): [number, any] {
+  return [200, { choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }], usage: {}, _cut: true }]
+}
+
 /**
  * One POST. Returns (status, parsed JSON) on success, else (status, error text); status 0 is a network failure.
  * A streamed reply is rebuilt from its server-sent events, with the seconds its first data took as `_first`.
@@ -150,51 +155,55 @@ export async function send(url: string, key: string, payload: string, extra: Rec
   const began = now()
   const streaming = JSON.parse(payload).stream === true
   const timeoutMs = Math.min(timeout, streaming && idle ? idle : timeout) * 1000
+  // Socket inactivity and total time are independent. A gateway can send heartbeats for hours.
+  const clock = new AbortController()
+  const timer = deadline === null ? undefined : setTimeout(() => clock.abort(), Math.max(1, Math.ceil(deadline * 1000)))
   let got: any
   try {
-    got = await request(url, payload, headers, timeoutMs)
-    try {
-      if (got.status >= 200 && got.status < 300) {
-        if (String(got.res.headers['content-type'] ?? '').split(';')[0].toLowerCase() !== 'text/event-stream') {
-          const body = await readAll(got.res)
-          const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body)
-          return [got.status, JSON.parse(text)]
-        }
-        const reply = await sse(got.res, began, deadline)
-        return Array.isArray(reply) ? reply as [number, any] : [got.status, reply]
-      }
-    } finally {
-      got.off()
+    got = await request(url, payload, headers, timeoutMs, clock.signal)
+    if (got.status < 200 || got.status >= 300) {
+      const text = (await readAll(got.res)).toString('utf8').replace(/\s+/g, ' ').trim()
+      return [got.status, cpHead(text, 300)]
     }
+    if (String(got.res.headers['content-type'] ?? '').split(';')[0].toLowerCase() !== 'text/event-stream') {
+      const body = await readAll(got.res)
+      if (deadline !== null && now() - began >= deadline) return timedOutReply()
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body)
+      return [got.status, JSON.parse(text)]
+    }
+    const reply = await sse(got.res, began, deadline, clock.signal)
+    return Array.isArray(reply) ? reply as [number, any] : [got.status, reply]
   } catch (error) {
     if (error instanceof Interrupted || (got && got.res.interrupted)) throw new Interrupted()
+    if (clock.signal.aborted) {
+      if (got && (got.status < 200 || got.status >= 300)) return [got.status, 'error body timed out']
+      return timedOutReply()
+    }
     if (got && got.res.timedOut) return [0, errorText(timeoutError())]
     return [0, errorText(error)]
-  }
-  // Read an HTTP error's body outside the network catch: as in Python, a failure here is not an HTTP status.
-  try {
-    const text = (await readAll(got.res)).toString('utf8').replace(/\s+/g, ' ').trim()
-    return [got.status, cpHead(text, 300)]
-  } catch (error) {
-    if (error instanceof Interrupted || got.res.interrupted) throw new Interrupted()
-    throw error
   } finally {
-    got.off()
+    clearTimeout(timer)
+    got?.off()
   }
 }
 
 /** Split a response into lines, decoding each as strict UTF-8, like iterating over http.client's response. */
-async function* lines(stream: any): AsyncGenerator<string> {
+async function* lines(stream: any, signal?: AbortSignal): AsyncGenerator<string> {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let buffer = Buffer.alloc(0)
-  for await (const chunk of stream) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    buffer = buffer.length ? Buffer.concat([buffer, bytes]) : bytes
-    let newline: number
-    while ((newline = buffer.indexOf(10)) >= 0) {
-      yield decoder.decode(buffer.subarray(0, newline))
-      buffer = buffer.subarray(newline + 1)
+  try {
+    for await (const chunk of stream) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      buffer = buffer.length ? Buffer.concat([buffer, bytes]) : bytes
+      let newline: number
+      while ((newline = buffer.indexOf(10)) >= 0) {
+        yield decoder.decode(buffer.subarray(0, newline))
+        buffer = buffer.subarray(newline + 1)
+      }
     }
+  } catch (error) {
+    if (signal?.aborted) return  // keep the complete events for the reviewer, never the torn last line
+    throw error
   }
   if (buffer.length) yield decoder.decode(buffer)
 }
@@ -204,7 +213,7 @@ async function* lines(stream: any): AsyncGenerator<string> {
  * finish_reason and the usage chunk. A stream that fails gives [status, why] instead: an error event, or an end
  * with neither a finish_reason nor [DONE].
  */
-export async function sse(r: any, began: number, deadline: number | null): Promise<any> {
+export async function sse(r: any, began: number, deadline: number | null, signal?: AbortSignal): Promise<any> {
   const content = []
   const thoughts: Record<string, any[]> = {}
   const calls = new Map<any, any>()
@@ -214,8 +223,12 @@ export async function sse(r: any, began: number, deadline: number | null): Promi
   let event = null
   let cutShort = false
   let done = false
-  for await (const raw of lines(r)) {
+  for await (const raw of lines(r, signal)) {
     checkInterrupt()
+    if (deadline !== null && now() - began >= deadline) {
+      cutShort = true
+      break
+    }
     const line = raw.trim()
     if (!line || line.startsWith(':')) continue
     if (line.startsWith('event:')) {
@@ -266,16 +279,13 @@ export async function sse(r: any, began: number, deadline: number | null): Promi
       })
       finish = truthy(choice.finish_reason) ? choice.finish_reason : finish
     }
-    if (deadline !== null && now() - began > deadline) {
-      finish = 'length'
-      cutShort = true
-      break
-    }
   }
+  if (signal?.aborted) cutShort = true
+  if (cutShort) finish = 'length'
   if (finish === null && !cutShort && !done) return [0, 'stream ended early']
   const message: any = { role: 'assistant', content: joined(content) }
   for (const field of Object.keys(thoughts)) message[field] = joined(thoughts[field])
-  if (calls.size) {
+  if (calls.size && !cutShort) {
     const entries = [...calls.entries()].sort((a, b) => {
       if (typeof a[0] === 'number' && typeof b[0] === 'number') return a[0] - b[0]
       if (typeof a[0] === 'string' && typeof b[0] === 'string') return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
@@ -383,7 +393,7 @@ export function replayable(message: any, effort: string): any {
  * `dsk run --profile`, that holds the session there. Its route is named as when it started: renames count.
  */
 export function laterProfiles(s: Session, cfg: Cfg): string[] {
-  const route = (s.head.route as any[]).map((n) => get(ALIASES, n, n))
+  const route = [...new Set(s.head.route.map((n) => has(ALIASES, n) ? ALIASES[n] : n))]
   const moved = [...s.of('series')].reverse().find((r) => r.why === 'failover') || null
   if (!route.includes(s.profile) || (moved && get(moved, 'status') === 'chosen')) return []
   return route.slice(route.indexOf(s.profile) + 1).filter((n) => has(cfg.profiles, n))

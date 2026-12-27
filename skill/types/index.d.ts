@@ -24,8 +24,11 @@ export type Job = {
   step?: string
   /** The profile the run left and why (`coralbricks 429`), or empty. */
   failover: string
-  /** Dollars so far, or null when a profile it used has no `price`. */
+  /** Worker and reviewer dollars so far, or null when a profile it used has no `price`. */
   cost: number | null
+  /** The two parts of the bill. Token counters above follow the worker's turns alone. */
+  worker_cost?: number | null
+  reviewer_cost?: number | null
   /** The question, or why the run stopped. */
   note: string
   changed: number
@@ -35,6 +38,8 @@ export type Job = {
   root: string
   worktree: boolean
   created: number
+  /** The start of the latest round, absent on earlier versions. */
+  round_started?: number
   active: number
 }
 

@@ -37,12 +37,18 @@ export function turnLine(s, turn) {
     return (`t${String(turn).padEnd(3)} in ${String(u['prompt']).padStart(7)} hit ${String(hit).padStart(7)} miss ${String(miss).padStart(7)} out ${String(u['out']).padStart(6)} | `
         + (failed ? `[${failed}] ` : '') + acts.join('; '));
 }
-/** The worker's change set: its files, from the start snapshot (or the tree `since`) to its last stop. */
-export function workerDiff(s, flags = [], options = {}) {
-    const S = s;
-    const st = S.last('state');
-    const paths = ((get(st, 'changed', [])) || []).map(([, , p]) => ':(literal)' + p);
-    return paths.length ? git(S.head['root'], ['diff', ...flags, options.since || scope(S)['start'], st['end'], '--', ...paths]) : '';
+/** A review delta includes paths restored to their original contents. A whole diff stays cumulative. */
+export function workerDiff(s, previous) {
+    const st = s.last('state');
+    const paths = new Set();
+    for (const state of [previous, st]) {
+        for (const [, , p] of (state?.changed ?? []))
+            paths.add(':(literal)' + p);
+    }
+    if (!paths.size || !st?.end)
+        return '';
+    return git(s.head.root, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/',
+        previous?.end ?? scope(s).start, st.end, '--', ...paths]);
 }
 /**
  * The checks the worker ran itself, and saw pass, in a turn before the first one that changed a file: a check
@@ -62,13 +68,12 @@ export function passedBefore(s) {
     let passed = [];
     let turn = [];
     if (recs[start] && recs[start]['t'] === 'reject') { // dsk ran these when the rejected round stopped
-        let stopped = { results: [] };
-        for (let i = start - 1; i >= 0; i--)
-            if (recs[i]['t'] === 'checks') {
-                stopped = recs[i];
-                break;
-            }
-        passed = (stopped['results']).filter(([, code]) => code === 0).map(([cmd]) => cmd);
+        const prior = recs.slice(0, start);
+        const stopped = prior.findLast((r) => r.t === 'round' || r.t === 'checks');
+        const priorEnd = prior.findLast((r) => r.t === 'state')?.end;
+        if (stopped?.t === 'checks' && (!stopped.tree || stopped.tree === priorEnd)) {
+            passed = stopped.results.filter(([, code]) => code === 0).map(([cmd]) => cmd);
+        }
     }
     for (const r of recs.slice(start)) {
         const touched = r['touched'];
@@ -138,19 +143,46 @@ function headline(S, status) {
     }
     return top.join(' · ');
 }
-/** The `checks:` line: each check dsk ran with its exit code, or that none ran because a bad stop left no change. */
-function checksText(S, st, status, checks) {
-    const ran = get(st, 'checked'); // a bad stop leaves the checks unrun when the worker changed no files
-    const scopedChecks = (scope(S)['checks'] || []);
-    return (status === 'stuck' || status === 'limit') && ran === false && scopedChecks.length
-        ? 'not run: the worker changed no files'
-        : (checks['results']).map(([cmd, code]) => `${cmd} → ${code}`).join('; ');
+/** The evidence both report formats show. Only the latest check of this round can describe this snapshot. */
+function evidence(s) {
+    const state = s.last('state');
+    const mark = s.last('round', 'checks');
+    const last = mark?.t === 'checks' ? mark : null;
+    const stale = Boolean(last?.tree && last.tree !== state.end);
+    const results = state.checked === false ? [] : (last?.results ?? []);
+    const current = stale ? results.filter(([, code]) => code !== 0) : results;
+    const records = s.last('base') ? s.since('base', 'ledger', 'gate') : s.of('ledger', 'gate');
+    const passing = new Set(current.filter(([, code]) => code === 0).map(([cmd]) => cmd));
+    const files = (state.changed ?? []).map(([a, d, path]) => ({
+        path, added: a === '-' ? null : Number(a), deleted: d === '-' ? null : Number(d),
+    }));
+    return {
+        files,
+        checks: current.map(([cmd, code]) => ({ cmd, code })),
+        checked: stale ? false : get(state, 'checked'),
+        checks_stale: stale,
+        passed_before: files.length ? passedBefore(s).filter((cmd) => passing.has(cmd)) : [],
+        recheck: rechecked(s),
+        reviewer: reviewed(s),
+        notes: records.filter((r) => r.t === 'ledger' && r.fn === 'note').map((r) => String(r.arg)),
+        reverted: [...new Set(records.flatMap((g) => g.reverted ?? []))],
+        ignored: (state.ignored ?? []),
+        mixed: (state.mixed ?? []),
+        late: (state.late ?? []),
+        ...(has(state, 'cited') ? { cited: state.cited, search_only: state.search_only ?? [], unverified: state.unverified } : {}),
+    };
 }
-/** The `caution:` line: the checks that pass now and passed before the change too, so they show nothing about it. */
-function cautionText(S, st, checks) {
-    const passing = new Set((checks['results']).filter(([, code]) => code === 0).map(([cmd]) => cmd)); // a check that fails now needs no such warning
-    const changed = get(st, 'changed');
-    const before = changed && changed.length ? (passedBefore(S)).filter((cmd) => passing.has(cmd)) : [];
+/** The checks that still describe this tree, or the reason none are available. */
+function checksText(s, status, data) {
+    const lines = data.checks.map(({ cmd, code }) => `${cmd} → ${code}`);
+    if (data.checks_stale)
+        lines.unshift('files changed since checks began, rerun checks before accepting');
+    if ((status === 'stuck' || status === 'limit') && data.checked === false && scope(s).checks?.length)
+        return 'not run: the worker changed no files';
+    return lines.join('; ');
+}
+/** Checks that passed before the change too say little about whether it fixed the problem. */
+function cautionText(S, before) {
     if (!before.length)
         return '';
     const mark = S.last('base', 'reject') || {};
@@ -186,6 +218,8 @@ function reviewText(verdicts, st) {
     if ((verdicts['sent']).length && get(st, 'end')) {
         parts.push(`quotes still in the code: ${(verdicts['still_there']).length} of ${(verdicts['sent']).length}`);
     }
+    if (verdicts.stale)
+        parts.push('files changed since the last review');
     return parts.join(' · ');
 }
 /** The `ignored:` line: a write() to files git ignores is in no diff, so nothing else in the report names them. */
@@ -234,9 +268,10 @@ function contextText(S, cfg) {
 /** The diff a review packet or a bad stop ends with: what changed since the lead's last review of the round, cut to `cap` lines. */
 function diffLines(S, status, cap) {
     const reviews = S.last('base') ? S.since('base', 'state') : S.of('state');
-    const seen = status === 'review' ? (reviews).filter((r) => r['status'] === 'review').map((r) => r['end']).slice(0, -1) : [];
-    const diff = splitLines(workerDiff(S, [], { since: seen.length ? seen[seen.length - 1] : null }));
-    const lines = seen.length ? [`diff since your last review (the whole diff: dsk show ${S.id} --diff)`] : [];
+    const previous = status === 'review' || status === 'done'
+        ? reviews.slice(0, -1).findLast((r) => r.status === 'review' && r.end) : undefined;
+    const diff = splitLines(workerDiff(S, previous));
+    const lines = previous ? [`diff since your last review (the whole diff: dsk show ${S.id} --diff)`] : [];
     lines.push(...diff.slice(0, cap));
     if (diff.length > cap)
         lines.push(`... ${diff.length - cap} more diff lines: dsk show ${S.id} --diff`);
@@ -244,11 +279,9 @@ function diffLines(S, status, cap) {
 }
 /** The short report for the session's last stop, or the review packet. `summary`, `answer`, `question`, `notes`
  * and `open` are the worker's words, and a `finding` line is the reviewer's; every other line is measured. */
-export function report(s, review = false, cfg = null) {
-    const S = s;
-    const st = S.last('state') || {};
-    const ledger = S.of('ledger');
-    const checks = S.last('checks') || { results: [] };
+export function report(S, review = false, cfg = null) {
+    const st = S.last('state');
+    const data = evidence(S);
     const status = S.status();
     const lines = [headline(S, status)];
     const partial = review || status === 'stuck' || status === 'limit';
@@ -263,15 +296,15 @@ export function report(s, review = false, cfg = null) {
     line('error', get(st, 'error') || (st['status'] === 'running' && status === 'error' && 'interrupted: its dsk process is gone'));
     line('why', get(st, 'why'));
     line('sandbox', get(S.head, 'unsandboxed') && `off: ${S.head['unsandboxed']}`);
-    line('notes', partial && ledger.filter((r) => r['fn'] === 'note').map((r) => r['arg']).join(' | '));
+    line('notes', partial && data.notes.join(' | '));
     line(status === 'done' ? 'answer' : 'summary', cpHead(status === 'done' ? answerText(S) : (get(st, 'summary', '') ?? ''), 1500));
     line('open', get(st, 'open'));
-    line('checks', checksText(S, st, status, checks));
-    line('caution', cautionText(S, st, checks));
-    const look = rechecked(S);
+    line('checks', checksText(S, status, data));
+    line('caution', cautionText(S, data.passed_before));
+    const look = data.recheck;
     if (look)
         line('recheck', recheckText(look));
-    const verdicts = reviewed(S);
+    const verdicts = data.reviewer;
     if (verdicts) {
         line('review', reviewText(verdicts, st));
         for (const c of partial ? verdicts['calls'] : []) {
@@ -280,13 +313,16 @@ export function report(s, review = false, cfg = null) {
             }
         }
     }
-    const reverted = [...new Set((S.of('gate')).flatMap((g) => g['reverted']))];
-    line('scope', reverted.length ? `reverted ${reverted.join(', ')} (copies in ${path.join(S.dir, 'reverted')})` : '');
-    line('changed', ((get(st, 'changed', [])) || []).map(([a, d, p]) => `${p} (${a === '-' ? 'binary' : `+${a}` + (d !== '0' ? ` -${d}` : '')})`).join(', '));
-    line('ignored', ignoredText(S, (get(st, 'ignored', [])) || []));
-    if (has(st, 'cited')) {
-        const bad = st['unverified'];
-        line('sources', `${st['cited']} cited, ` + (bad && bad.length ? `${bad.length} unverified: ${bad.slice(0, 5).join(' ')}` : 'all opened in this session'));
+    line('scope', data.reverted.length ? `reverted ${data.reverted.join(', ')} (copies in ${path.join(S.dir, 'reverted')})` : '');
+    line('changed', data.files.map(({ path, added, deleted }) => `${path} (${added === null ? 'binary' : `+${added}` + (deleted ? ` -${deleted}` : '')})`).join(', '));
+    line('mixed', data.mixed.length && `${data.mixed.join(', ')} also changed outside the worker's turns`);
+    line('late', data.late.length && `other edits in the worktree: ${data.late.join(', ')}`);
+    line('ignored', ignoredText(S, data.ignored));
+    if (data.cited !== undefined) {
+        const bad = data.unverified;
+        const found = data.search_only.length;
+        line('sources', `${data.cited} cited, ` + (bad.length ? `${bad.length} unverified: ${bad.slice(0, 5).join(' ')}`
+            : found ? `${found} from search results only, ${data.cited - found} opened` : 'all opened in this session'));
     }
     const reread = rereadShare(S);
     if (reread !== null && reread > 0.2)
@@ -305,33 +341,20 @@ export function report(s, review = false, cfg = null) {
 }
 /** The report as one JSON object: `job()`'s measured data, plus the words the text report says, measured from
  * the log the same way `report()` measures them, so the two never disagree. */
-export function reportJson(s, cfg) {
-    const S = s;
-    const st = S.last('state') || {};
-    const ledger = S.of('ledger');
-    const checks = S.last('checks') || { results: [] };
+export function reportJson(S, cfg) {
+    const st = S.last('state');
     const status = S.status();
-    const passing = new Set((checks['results']).filter(([, code]) => code === 0).map(([cmd]) => cmd)); // a check that fails now needs no such warning
     const head = S.head;
     const last = S.last('usage');
-    const changed = get(st, 'changed');
     const profiles = cfg ? get(cfg, 'profiles', {}) : {};
     const profile = get(profiles, S.profile, {});
-    const reverted = [...new Set((S.of('gate')).flatMap((g) => g['reverted']))];
     return {
         ...job(S, cfg),
+        ...evidence(S),
         left: leftProfiles(S),
         summary: get(st, 'summary', ''), answer: status === 'done' ? answerText(S) : '',
         question: get(st, 'question') || '', error: get(st, 'error') || '', why: get(st, 'why') || '',
-        open: get(st, 'open') || '', notes: ledger.filter((r) => r['fn'] === 'note').map((r) => r['arg']),
-        checks: (checks['results']).map(([cmd, code]) => ({ cmd, code })),
-        checked: get(st, 'checked'),
-        passed_before: changed && changed.length ? (passedBefore(S)).filter((cmd) => passing.has(cmd)) : [],
-        recheck: rechecked(S) ?? null,
-        reviewer: reviewed(S) ?? null,
-        files: ((changed) || []).map(([a, d, p]) => ({ path: p, added: a === '-' ? null : Math.trunc(Number(a)), deleted: d === '-' ? null : Math.trunc(Number(d)) })),
-        reverted,
-        ignored: get(st, 'ignored') || [],
+        open: get(st, 'open', ''),
         workdir: head['worktree'] ? head['workdir'] : '',
         context: { used: last ? last['prompt'] + last['out'] : 0,
             limit: get(profile, 'compact_at', 32000),

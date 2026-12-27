@@ -10,7 +10,7 @@ import { cmdAnswer, cmdBench, cmdContinue, cmdRun, cmdShow, cmdWait } from './li
 import { config } from './lib/config.js';
 import { cmdDoctor, cmdProvider, cmdWeb } from './lib/providers.js';
 import { cmdConfigure, cmdPrune, cmdStats, cmdStatus } from './lib/stats.js';
-import { MAX_TOKENS } from './lib/texts.js';
+import { DEFAULTS, MAX_TOKENS } from './lib/texts.js';
 /** A parse error, printed as `dsk · error: ...` with exit code 1: argparse's 2 is dsk's `question`. */
 class ParseError extends Error {
 }
@@ -65,7 +65,7 @@ function commands() {
     wait.options.push({ flags: ['--timeout'], dest: 'timeout', action: 'store', type: 'float', metavar: 'SECONDS',
         help: 'give up after this long, with exit code 124' }, json());
     const status = command('status', "this project's sessions", cmdStatus);
-    status.options.push({ flags: ['--hook'], dest: 'hook', action: 'store_true', help: 'act as a Stop hook' }, json("the last day's sessions on any project, as JSON"));
+    status.options.push({ flags: ['--hook'], dest: 'hook', action: 'store_true', help: 'act as a Stop hook' }, json("running jobs and sessions active in the last day, as JSON"));
     const stats = command('stats', 'what the sessions measured: turns, tokens, time', cmdStats);
     stats.positionals.push({ dest: 'id', nargs: '*', help: 'sessions to measure (default: the last N days)' });
     stats.options.push({ flags: ['--days'], dest: 'days', action: 'store', type: 'int', default: 7, metavar: 'N', help: 'how far back to look (default 7)' }, { flags: ['--project'], dest: 'project', action: 'store_true', help: "only this project's sessions" }, json('as JSON'), { flags: ['--sessions'], dest: 'sessions', action: 'store_true', help: 'add a line per session' });
@@ -319,7 +319,9 @@ async function main(argv = process.argv.slice(2)) {
     G.json = ['run', 'answer', 'continue', 'reject', 'show', 'wait'].includes(c.name) && Boolean(args['json']);
     interruptOnSignals();
     try {
-        return Number(await c.run(args, config())) || 0;
+        // Stop reads only session logs. Configure stores the form before reading config under its own error handler.
+        const cfg = args.hook && !args.json ? DEFAULTS : config();
+        return Number(await c.run(args, cfg)) || 0;
     }
     catch (e) {
         if (e instanceof Fail || isOsError(e)) {

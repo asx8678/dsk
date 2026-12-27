@@ -4,7 +4,7 @@ const path = process.getBuiltinModule('node:path');
 const { isDeepStrictEqual: sameJSON } = process.getBuiltinModule('node:util');
 import { PyFloat, pySum, Fail, Interrupted, SCRIPTS, STATE, cpHead, dumps, eprint, fixed, get, has, now, print, pyRound, pythonPath, xdg, pyJsonAscii, words } from './base.js';
 import { projectRoot } from './commands.js';
-import { config, plugin, secret, setup } from './config.js';
+import { ALIASES, config, plugin, secret, setup } from './config.js';
 import { roundLimit, scope } from './gates.js';
 import { cachedShare, kilo } from './reports.js';
 import { Session } from './session.js';
@@ -58,6 +58,18 @@ function listdir(dir) {
     }
     return names;
 }
+/** A missing or damaged log must not hide the other jobs. Explicit requests still report the error. */
+function readForList(sid) {
+    try {
+        const s = new Session(sid);
+        return s.recs.length && s.head?.t === 'head' && s.last('state') ? s : null;
+    }
+    catch (error) {
+        if (error instanceof Fail)
+            return null;
+        throw error;
+    }
+}
 /** The sessions whose head satisfies `wanted`. Only the first line of the other logs is read. */
 export function sessions(wanted) {
     const found = [];
@@ -71,20 +83,33 @@ export function sessions(wanted) {
             continue; // a lock file, or a session that is only just being created
         }
         if (get(head, 't') === 'head' && wanted(head)) {
-            const s = new Session(sid);
-            if (s.last('state'))
+            const s = readForList(sid);
+            if (s)
                 found.push(s);
         }
     }
     return found;
 }
-/** What a session's usage cost at its profiles' prices, or null when one of them has no price. */
-function sessionCost(cfg, usage) {
-    const prices = usage.map((u) => get(get(cfg.profiles, u.profile, {}), 'price'));
-    return !prices.every((p) => p) ? null : pySum(usage.map((u, i) => {
-        const p = prices[i];
-        return ((u.prompt - (u.hit || 0)) * p.in + (u.hit || 0) * p.cached + u.out * p.out) / 1e6;
-    }));
+/** Dollars at each request's profile price. No calls cost zero; an unpriced call makes the total unknown. */
+function costOf(cfg, usage) {
+    const costs = [];
+    for (const u of usage) {
+        const name = get(ALIASES, u.profile) ?? u.profile;
+        const p = get(cfg.profiles, name)?.price;
+        if (!p || ![p.in, p.cached, p.out].every(Number.isFinite))
+            return null;
+        const hit = u.hit || 0;
+        costs.push(((u.prompt - hit) * p.in + hit * p.cached + u.out * p.out) / 1e6);
+    }
+    return pySum(costs);
+}
+/** Reviewer replies have their own usage, even when their verdict is unusable. Skipped reviews have none. */
+function sessionCosts(s, cfg, usage) {
+    const reviews = s.of('reviewer').filter(r => has(r, 'prompt') && has(r, 'out'));
+    const worker_cost = costOf(cfg, usage);
+    const reviewer_cost = costOf(cfg, reviews);
+    const cost = worker_cost === null || reviewer_cost === null ? null : worker_cost + reviewer_cost;
+    return { cost, worker_cost, reviewer_cost };
 }
 /** Each failover of a session in order: the profile it left, and why. */
 function failovers(series) {
@@ -102,7 +127,7 @@ export function job(s, cfg) {
     const phase = !tail.some((r) => r.t === 'usage') ? 'model' : checking ? 'checks' : 'script';
     return { id: s.id, status, phase: status === 'running' ? phase : '', profile: s.profile,
         doing: last.t === 'doing' && status === 'running' ? cpHead(words(last.arg), 80) : '',
-        failover: failovers(series).at(-1) ?? '', cost: sessionCost(cfg, usage),
+        failover: failovers(series).at(-1) ?? '', ...sessionCosts(s, cfg, usage),
         turn: s.since('round', 'result').length, max_turns: roundLimit(s.recs), turns: s.turn,
         in: usage.reduce((n, u) => n + u.prompt, 0), out: usage.reduce((n, u) => n + u.out, 0), cached: cachedShare(usage),
         act: done.length && status === 'running' ? cpHead(words(`${done[done.length - 1].fn} ${done[done.length - 1].arg}`), 80) : '',
@@ -111,7 +136,7 @@ export function job(s, cfg) {
         changed: (get(st, 'changed') || []).length,
         brief: cpHead(words(get(scope(s), 'task') || head.brief), 300),
         owner: head.owner, root: head.root, worktree: head.worktree, created: head.created,
-        active: mtime(s.path) };
+        round_started: s.last('round')?.at ?? head.created, active: mtime(s.path) };
 }
 /** The middle value, the lower of the two in the middle of an even count, and 0 when there is nothing to measure. */
 export function median(values) {
@@ -191,7 +216,7 @@ export function metrics(s, cfg) {
         cut: results.filter((r) => String(r.text).includes('characters cut here')).length,
         in: usage.reduce((n, u) => n + u.prompt, 0), out: usage.reduce((n, u) => n + u.out, 0),
         hit: usage.reduce((n, u) => n + (u.hit || 0), 0), cached: cachedShare(usage),
-        max_out: usage.length ? Math.max(...usage.map((u) => u.out)) : 0, speed, cost: sessionCost(cfg, usage),
+        max_out: usage.length ? Math.max(...usage.map((u) => u.out)) : 0, speed, ...sessionCosts(s, cfg, usage),
         // a session that began before timestamps is stamped only at its end: its time is unknown, not zero
         seconds: has(head, 'at') ? pyRound(stamped[stamped.length - 1] - head.at, 1) : null,
         model_seconds: reqs.length ? pyRound(model, 1) : null,
@@ -235,9 +260,18 @@ export function statsSummary(pairs) {
     let spentLine = `in ${kilo(ms.reduce((n, m) => n + m.in, 0))} ` +
         `(${share(ms.reduce((n, m) => n + m.hit, 0), ms.reduce((n, m) => n + m.in, 0))}% cached) · ` +
         `out ${kilo(ms.reduce((n, m) => n + m.out, 0))}`;
-    if (ms.every((m) => m.cost !== null))
-        spentLine += ` · $${fixed(pySum(ms.map((m) => m.cost)), 2)}`;
+    const dollars = (field) => {
+        if (ms.some(m => m[field] === null))
+            return 'unknown';
+        const total = pySum(ms.map(m => m[field]));
+        return `$${fixed(total, total < 0.01 ? 4 : 2)}`;
+    };
+    const reviewed = pairs.some(([s]) => s.of('reviewer').some(r => has(r, 'prompt') && has(r, 'out')));
+    if (!reviewed && ms.every(m => m.cost !== null))
+        spentLine += ` · ${dollars('cost')}`;
     lines.push(label('tokens', spentLine));
+    if (reviewed)
+        lines.push(label('cost', `worker ${dollars('worker_cost')} · reviewer ${dollars('reviewer_cost')} · total ${dollars('cost')}`));
     const rejected = ms.reduce((n, m) => n + m.rejects, 0);
     lines.push(label('rounds', `${rejected} rejected rounds in ${ms.filter((m) => m.rejects).length} sessions · ` +
         `${ms.reduce((n, m) => n + m.continues, 0)} continued`));
@@ -304,12 +338,16 @@ export function sessionLine(m) {
  * polls; with --hook, the Claude Code Stop hook, which sends the lead back to work that waits for its review.
  */
 export function cmdStatus(args, cfg) {
-    if (args.json) { // every session of the last day, on any project, newest first: for a display that polls
+    if (args.json) { // Running sessions and those active in the last day, on any project, most recent activity first.
+        if (!fs.existsSync(STATE)) {
+            print(dumps({ jobs: [] }));
+            return 0;
+        }
         // What a kept job was made with besides its log: this code's fields (bump the number) and the prices.
         const cache = path.join(STATE, 'status.json');
         // A Map, not an object: the order is os.listdir's, which the cache keeps and the sort below keeps for ties, and an
         // object would put ids made of digits first.
-        const made = [3, Object.fromEntries(Object.entries(cfg.profiles).map(([k, v]) => [k, get(v, 'price')]))];
+        const made = [4, Object.fromEntries(Object.entries(cfg.profiles).map(([k, v]) => [k, get(v, 'price')])), ALIASES];
         const fresh = new Map([['for', made]]);
         let old = {};
         try {
@@ -319,8 +357,7 @@ export function cmdStatus(args, cfg) {
             old = {};
         }
         old = sameJSON(get(old, 'for'), made) ? old : {};
-        const dirs = fs.existsSync(STATE) && fs.statSync(STATE).isDirectory() ? listdir(STATE) : [];
-        for (const sid of dirs) {
+        for (const sid of listdir(STATE)) {
             let stat;
             try {
                 stat = fs.statSync(path.join(STATE, sid, 'log.jsonl'), { bigint: true });
@@ -334,17 +371,18 @@ export function cmdStatus(args, cfg) {
                 fresh.set(sid, had); // a log that has not moved since its session stopped is not read again
                 continue;
             }
-            const s = new Session(sid);
-            if (s.recs.length && get(s.head, 't') === 'head' && s.last('state'))
+            const s = readForList(sid);
+            if (s)
                 fresh.set(sid, { key, job: job(s, cfg) });
         }
         if (!sameJSON(Object.fromEntries(fresh), old)) {
             fs.writeFileSync(cache + `.${process.pid}`, pyJsonAscii(fresh), 'utf8');
             fs.renameSync(cache + `.${process.pid}`, cache);
         }
+        const since = now() - 86400;
         const recent = [...fresh].filter(([sid]) => sid !== 'for').map(([, e]) => e.job)
-            .filter((j) => j.created > now() - 86400);
-        recent.sort((a, b) => b.created - a.created);
+            .filter((j) => j.status === 'running' || j.active > since);
+        recent.sort((a, b) => b.active - a.active || b.created - a.created);
         print(dumps({ jobs: recent }));
         return 0;
     }
@@ -366,12 +404,14 @@ export function cmdStatus(args, cfg) {
     }
     const root = projectRoot() || process.cwd();
     const mine = sessions((head) => head.root === root);
-    const open = mine.filter((s) => !['accepted', 'dropped', 'done'].includes(s.status()));
-    for (const s of open) {
-        const age = Math.floor(Math.trunc(now() - s.head.created) / 60); // minutes: int(seconds) // 60, as in dsk.py
-        print(`dsk ${s.id} · ${s.status()} · ${Math.floor(age / 60)}h${String(age % 60).padStart(2, '0')}m ago · ${cpHead(s.head.brief, 60)}`);
+    const open = mine.filter(s => !['accepted', 'dropped', 'done'].includes(s.status()))
+        .map(s => ({ s, active: mtime(s.path) })).sort((a, b) => b.active - a.active);
+    for (const { s, active } of open) {
+        const age = Math.max(0, Math.floor((now() - active) / 60));
+        const brief = words(get(scope(s), 'task') || s.head.brief);
+        print(`dsk ${s.id} · ${s.status()} · ${Math.floor(age / 60)}h${String(age % 60).padStart(2, '0')}m ago · ${cpHead(brief, 60)}`);
     }
-    print(`${open.length} open, ${mine.length - open.length} finished` + (open.length ? `\nnext:    dsk show ${open[0].id}` : ''));
+    print(`${open.length} open, ${mine.length - open.length} finished` + (open.length ? `\nnext:    dsk show ${open[0].s.id}` : ''));
     return 0;
 }
 /** What the sessions measured, read from their logs: turns, kinds, tokens, time, rounds and profiles. */
@@ -616,6 +656,8 @@ export function cmdConfigure(args, cfg) {
         catch (e) { // a hook must never stand in the way of a session or a prompt
             if (e instanceof Interrupted)
                 throw e;
+            if (args.announce && e instanceof Fail)
+                print(pyJsonAscii({ systemMessage: `dsk configuration error: ${e.message}` }));
         }
         return 0;
     }

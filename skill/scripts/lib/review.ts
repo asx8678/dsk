@@ -340,7 +340,7 @@ export async function independentReview(s: Session, cfg: Cfg, turn: number, over
 
 /** The independent reviews of the round in flight, measured from the log: null when none was due, else each call as
  * recorded, and of the findings sent back, those whose quote is still in the file at the last stop. */
-export function reviewed(s: Session): { calls: Record<string, any>[]; sent: string[]; still_there: string[] } | null {
+export function reviewed(s: Session): { calls: Record<string, any>[]; sent: string[]; still_there: string[]; stale: boolean } | null {
   const calls = s.of('round').length ? s.since('round', 'reviewer') : []
   if (!calls.length) return null
   const st = s.last('state'), root = s.head['root']
@@ -349,6 +349,7 @@ export function reviewed(s: Session): { calls: Record<string, any>[]; sent: stri
   const texts = new Map<string, any>()
   if (get(st, 'end')) for (const f of sent) texts.set(f['path'], blob(root, st['end'], f['path']))
   return {
+    stale: Boolean(st.end && calls.at(-1)?.tree && calls.at(-1)?.tree !== st.end),
     calls: calls.map((r: any) => Object.fromEntries(Object.entries(r).filter(([k]) => k !== 't' && k !== 'at'))),
     sent: sent.map((f: any) => f['id']),
     still_there: sent.filter((f: any) => texts.get(f['path']) && locate(texts.get(f['path']), f['quote'])).map((f: any) => f['id']),

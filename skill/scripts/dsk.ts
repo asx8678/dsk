@@ -10,7 +10,7 @@ import { cmdAnswer, cmdBench, cmdContinue, cmdRun, cmdShow, cmdWait } from './li
 import { config } from './lib/config.ts'
 import { cmdDoctor, cmdProvider, cmdWeb } from './lib/providers.ts'
 import { cmdConfigure, cmdPrune, cmdStats, cmdStatus } from './lib/stats.ts'
-import { MAX_TOKENS } from './lib/texts.ts'
+import { DEFAULTS, MAX_TOKENS } from './lib/texts.ts'
 
 /**
  * One flag: argparse's action, type, choices, default and help, under its dest name. `bool` is a pair such as
@@ -126,7 +126,7 @@ function commands(): Command[] {
   const status = command('status', "this project's sessions", cmdStatus)
   status.options.push(
     { flags: ['--hook'], dest: 'hook', action: 'store_true', help: 'act as a Stop hook' },
-    json("the last day's sessions on any project, as JSON"))
+    json("running jobs and sessions active in the last day, as JSON"))
 
   const stats = command('stats', 'what the sessions measured: turns, tokens, time', cmdStats)
   stats.positionals.push({ dest: 'id', nargs: '*', help: 'sessions to measure (default: the last N days)' })
@@ -394,7 +394,9 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   G.json = ['run', 'answer', 'continue', 'reject', 'show', 'wait'].includes(c.name) && Boolean(args['json'])
   interruptOnSignals()
   try {
-    return Number(await c.run(args, config())) || 0
+    // Stop reads only session logs. Configure stores the form before reading config under its own error handler.
+    const cfg = args.hook && !args.json ? DEFAULTS as Cfg : config()
+    return Number(await c.run(args, cfg)) || 0
   } catch (e: any) {
     if (e instanceof Fail || isOsError(e)) {
       const message = e instanceof Fail ? e.message : osErrorText(e)

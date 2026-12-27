@@ -5,7 +5,7 @@ const path = process.getBuiltinModule('node:path');
 import { Fail, G, Interrupted, STATE, dumps, eprint, flock, get, has, now, print, runSync, sleep, isOsError, pyRepr, relPath } from './base.js';
 import { makeWorktree, refuseIgnored, removeWorktree, treeLock } from './accept.js';
 import { apiKey, searchKey } from './config.js';
-import { answerText, changes, halt, scope, settle, snapshot, tree } from './gates.js';
+import { answerText, halt, scope, settle, snapshot, tree } from './gates.js';
 import { firstMessage, loop, runHeader } from './loop.js';
 import { report, reportJson, turnLine, workerDiff } from './reports.js';
 import { sandboxMode } from './sandbox.js';
@@ -73,15 +73,14 @@ export async function drive(s, cfg, extra = "") {
 }
 /** Load and lock a session that `command` may act on: admits() in lifecycle.ts says which. */
 export function resume(sid, command) {
-    const s = new Session(sid).lock();
+    const s = new Session(sid, 'resume');
     if (s.head["start"] && !s.head["worktree"])
         s.treeLock = treeLock(s.head["root"]);
     if (s.last("state")["status"] === "running") { // we hold its lock, so the process that ran it died: record where it stopped
         const window = s.last("span", "gate");
         if (window && window["t"] === "span")
             settle(s, window["before"]);
-        const [end, changed] = changes(s);
-        s.add("state", { status: "error", end, changed, error: "interrupted: its dsk process was killed" });
+        halt(s, 'error', { error: 'interrupted: its dsk process was killed' });
     }
     // Which command may act on which status is admits()'s to say, whose laws gdp-wired proves (lib/lifecycle.ts).
     if (!admits(command, s.status())) {
@@ -199,6 +198,7 @@ export function chooseProfile(s, cfg, name) {
         if (!has(cfg["profiles"], s.profile)) // `dsk provider remove` took it away after the last round
             throw new Fail(`session ${s.id} ran on ${s.profile}, which was removed; choose another with --profile, one of: `
                 + `${cfg["route"].filter((n) => has(cfg["profiles"], n)).join(', ')}`);
+        apiKey(cfg.profiles[s.profile]);
         return;
     }
     if (!has(cfg["profiles"], name))
