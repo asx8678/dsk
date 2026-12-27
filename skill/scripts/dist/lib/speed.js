@@ -2,7 +2,7 @@
 const fs = process.getBuiltinModule('node:fs');
 const path = process.getBuiltinModule('node:path');
 import { Interrupted, STATE, eprint, fixed, flockWait, get, now as timeNow, pyJson, pyRound, tokenHex } from './base.js';
-import { claimSlot, secret } from './config.js';
+import { claimSlot, missingEndpoint, pool, secret } from './config.js';
 import { BENCH_PROMPT, SYSTEM } from './texts.js';
 import { headers, paused, release, requestBody, send } from './wire.js';
 /** The last measurement of every profile, {name: {"seconds", "why", "at"}}; {} when there is none or it is broken. */
@@ -21,6 +21,9 @@ export function speeds() {
 /** Time profile `name` with two small requests: {"seconds": the smaller one, rounded, or None, "why": why not}. */
 export async function probe(cfg, name) {
     const profile = get(get(cfg, 'profiles'), name);
+    const missing = missingEndpoint(profile);
+    if (missing)
+        return { seconds: null, why: 'missing ' + missing };
     const key = secret(profile.key_env);
     if (!key)
         return { seconds: null, why: 'no key' };
@@ -47,18 +50,28 @@ export async function probe(cfg, name) {
         release(cfg, name);
     }
 }
-/** Probe the profiles at the same time, one thread each, and merge the result into STATE/speed.json. */
+/** Probe independent pools in parallel and merge the result into STATE/speed.json. */
 export async function bench(cfg, names) {
     const results = new Map();
-    // Promise.all is the join the threads needed; a rejected probe is recorded, never fatal to the benchmark.
-    await Promise.all(names.map(async (name) => {
-        try {
-            results.set(name, await probe(cfg, name));
-        }
-        catch (e) { // one profile must never take the whole benchmark down with it
-            if (e instanceof Interrupted)
-                throw e;
-            results.set(name, { seconds: null, why: 'no answer' });
+    // This process holds at most one slot per pool. Never lend it to two probes at once.
+    const groups = new Map();
+    for (const name of names) {
+        const [key, limit] = pool(cfg, name);
+        const group = limit ? key : name;
+        if (!groups.has(group))
+            groups.set(group, []);
+        groups.get(group).push(name);
+    }
+    await Promise.all([...groups.values()].map(async (group) => {
+        for (const name of group) {
+            try {
+                results.set(name, await probe(cfg, name));
+            }
+            catch (e) { // one profile must never take the whole benchmark down with it
+                if (e instanceof Interrupted)
+                    throw e;
+                results.set(name, { seconds: null, why: 'no answer' });
+            }
         }
     }));
     const found = speeds();

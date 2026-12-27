@@ -371,6 +371,7 @@ export function reviewed(s) {
         for (const f of sent)
             texts.set(f['path'], blob(root, st['end'], f['path']));
     return {
+        stale: Boolean(st.end && calls.at(-1)?.tree && calls.at(-1)?.tree !== st.end),
         calls: calls.map((r) => Object.fromEntries(Object.entries(r).filter(([k]) => k !== 't' && k !== 'at'))),
         sent: sent.map((f) => f['id']),
         still_there: sent.filter((f) => texts.get(f['path']) && locate(texts.get(f['path']), f['quote'])).map((f) => f['id']),

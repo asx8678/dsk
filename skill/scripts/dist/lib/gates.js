@@ -52,6 +52,21 @@ export function git(cwd, args = [], options = {}) {
     }
     return done.out;
 }
+/** Git --numstat --no-renames -z: only the first two tabs separate fields. The path may contain any others. */
+export function numstat(text) {
+    return text.split('\0').filter(Boolean).map((entry) => {
+        const first = entry.indexOf('\t'), second = entry.indexOf('\t', first + 1);
+        if (first < 1 || second <= first + 1 || second === entry.length - 1)
+            throw new Fail('invalid git numstat record');
+        return [entry.slice(0, first), entry.slice(first + 1, second), entry.slice(second + 1)];
+    });
+}
+/** The full paths that differ between two snapshots, including both sides of a rename. */
+export function changedPaths(root, before, after) {
+    if (before === after)
+        return [];
+    return git(root, ['diff', '--name-only', '--no-renames', '-z', before, after]).split('\0').filter(Boolean);
+}
 /**
  * The working tree as a tree object, built in the session's own index so mine is untouched. The index is
  * kept between snapshots, so only files that changed are hashed again.
@@ -92,7 +107,8 @@ export function settle(s, before, turn = null) {
     }
     const workdir = s.head['workdir'];
     const allowed = matcher(scope(s)['allow']);
-    const listing = git(workdir, ['diff', '--name-status', '--no-renames', '-z', before, tree(s)]).split('\0');
+    const observed = tree(s);
+    const listing = git(workdir, ['diff', '--name-status', '--no-renames', '-z', before, observed]).split('\0');
     const pairs = [];
     for (let i = 0; i + 1 < listing.length; i += 2) {
         pairs.push([listing[i], listing[i + 1]]);
@@ -133,7 +149,8 @@ export function settle(s, before, turn = null) {
     }
     const reverted = outside.map(([, p]) => p);
     const touched = judged.filter((j) => j.verdict === 'worker').map((j) => j.p);
-    s.add('gate', { reverted, touched });
+    const theirs = judged.filter((j) => j.verdict === 'theirs').map((j) => j.p);
+    s.add('gate', { before, after: reverted.length ? tree(s) : observed, reverted, touched, ...(theirs.length ? { theirs } : {}) });
     return reverted;
 }
 /**
@@ -172,25 +189,50 @@ export async function gates(s, cfg, env) {
     finally { // also when the run is interrupted: what the checks left behind still has to be settled
         settle(s, before);
     }
-    s.add('checks', { results });
+    // A later check may itself edit what the first one tested. Only certify the input snapshot.
+    s.add('checks', { results, tree: before });
     return problem;
 }
-/**
- * (The tree of the working directory now, [added, deleted, path] for each file the worker changed since the
- * start.) A file that only someone else changed during the run is not part of the worker's change set.
- */
+/** The windows of this task, including corrections but excluding tasks before a continue. */
+function windows(s) {
+    return s.last('base') ? s.since('base', 'gate') : s.of('gate');
+}
+/** Snapshot the working tree. Separate the worker's files from changes only someone else made. */
 export function changes(s) {
     const head = s.head;
     if (!scope(s)['start']) {
-        return [null, []];
+        return [null, [], []];
     }
-    const windows = s.last('base') ? s.since('base', 'gate') : s.of('gate');
     const end = tree(s);
-    const touched = new Set(windows.flatMap((g) => (has(g, 'touched') ? g['touched'] : [])));
+    const touched = new Set(windows(s).flatMap((g) => g.touched ?? []));
     const stat = git(head['workdir'], ['diff', '--numstat', '--no-renames', '-z', scope(s)['start'], end]);
-    const changed = stat.split('\0').filter((entry) => entry).map((entry) => entry.split('\t'))
-        .filter((entry) => touched.has(entry[2]));
-    return [end, changed];
+    const rows = numstat(stat);
+    return [end, rows.filter(([, , p]) => touched.has(p)), rows.map((row) => row[2]).filter((p) => !touched.has(p))];
+}
+/** A reverse patch would undo the lead's edits too if a worker path changed outside its editing windows.
+ * Compare every gap, including the time waiting for the first reply and the time before the final stop. */
+function mixedPaths(s, end, changed) {
+    const others = new Set();
+    let previous = scope(s).start;
+    const records = s.last('base') ? s.since('base', 'gate', 'state') : s.of('gate', 'state');
+    for (const record of records) {
+        if (record.t === 'state' && !record.end)
+            continue;
+        // A pre-upgrade gate has no snapshots, but its stop still anchors the next correction.
+        const before = record.t === 'gate' ? record.before : record.end;
+        if (previous && before) {
+            for (const p of changedPaths(s.head.root, previous, before))
+                others.add(p);
+        }
+        for (const p of record.theirs ?? [])
+            others.add(p);
+        previous = record.t === 'gate' ? record.after : record.end;
+    }
+    if (previous) {
+        for (const p of changedPaths(s.head.root, previous, end))
+            others.add(p);
+    }
+    return changed.map((row) => row[2]).filter((p) => others.has(p));
 }
 /** The long answer written to @answer, or else the done() summary. */
 export function answerText(s, summary = "") {
@@ -237,29 +279,40 @@ export function ignoredWrites(s, changed) {
 /** Record a stop: snapshot the tree, measure what the worker changed, log the state. */
 export function halt(s, status = null, info = {}) {
     info = { ...info }; // Python's **info is a fresh dict: neither the caller's nor the previous stop's fields
-    const [end, changed] = changes(s);
+    const [end, changed, other] = changes(s);
+    const mixed = end && changed.length ? mixedPaths(s, end, changed) : [];
+    if (mixed.length)
+        info.mixed = mixed;
+    if (s.head.worktree && other.length)
+        info.late = other;
     const ignored = ignoredWrites(s, changed); // a hand-in of nothing but ignored files still changed the worktree
     if (ignored.length) {
         info['ignored'] = ignored;
     }
     if (s.head['web'] && has(info, 'summary')) { // research gate: a cited URL must come from search() or fetch() here
-        const seen = new Set();
+        const foundBySearch = new Set(), opened = new Set();
         for (const r of s.of('ledger')) {
-            if ((r['fn'] === 'search' || r['fn'] === 'fetch') && !has(r, 'err')) {
-                const urls = r['urls'];
-                const list = urls && urls.length ? urls : [r['arg']];
-                for (const u of list) {
-                    seen.add(u.replace(/\/+$/, ''));
-                }
+            if (has(r, 'err'))
+                continue;
+            if (r.fn === 'fetch' && typeof r.arg === 'string')
+                opened.add(r.arg.replace(/\/+$/, ''));
+            // A query can itself be a URL. Only a result returned by search is evidence.
+            if (r.fn === 'search' && Array.isArray(r.urls)) {
+                for (const url of r.urls)
+                    if (typeof url === 'string')
+                        foundBySearch.add(url.replace(/\/+$/, ''));
             }
         }
         const text = answerText(s, info['summary']);
         const found = text.match(/https?:\/\/[^\s<>"'`)\]]+/g) || [];
         const cited = [...new Set(found.map((u) => u.replace(/[.,;:!?\/]+$/, '')))].sort();
         info['cited'] = cited.length;
-        info['unverified'] = cited.filter((u) => !seen.has(u));
+        info['search_only'] = cited.filter((u) => foundBySearch.has(u) && !opened.has(u));
+        info['unverified'] = cited.filter((u) => !opened.has(u) && !foundBySearch.has(u));
     }
-    status = status || ((changed.length || ignored.length) ? 'review' : 'done');
+    // A worktree with edits by the lead still needs accept's late-edit handling even if the worker undid its own work.
+    const keep = s.head.worktree && end !== scope(s).start;
+    status = status || ((changed.length || ignored.length || keep) ? 'review' : 'done');
     s.add('state', { status, end, changed, ...info });
     return status;
 }

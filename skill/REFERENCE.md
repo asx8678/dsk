@@ -76,13 +76,15 @@ The last line of every report names the commands that are valid next.
 
 **Reviewing.** In a report, `summary`, `answer`, `notes`, `question` and `open` are the worker's claims, and a `finding` line is the reviewer's; every other line is measured by `dsk`. Judge the diff against the brief yourself; for a careful change above about 150 changed lines, hand the packet to the `dsk:reviewer` subagent, unless your instructions forbid subagents. After a rejected round, `dsk show ID --review` shows only what changed since your last review, and its checks passed before that round too, so `review` says nothing about your defects: rerun the repro of each one before `dsk accept`. After two rejected rounds, take the task over. When two runs of a parallel batch come back with the same defect, add the rule to the briefs of the runs still to start.
 
+A correction's `--review` shows the changes since the previous review, including files restored to their original state. `--diff` shows the total change for this task. A `mixed:` line flags files edited both inside and outside worker turns. Review them manually because in-place `--drop` will refuse to undo them. A `late:` line names other edits in a worktree. Keep a copy before discarding it.
+
 **Never tell the user that delegated work is finished before `dsk accept`.** A run that ended `done` changed nothing and takes no accept.
 
 ## Many runs of one kind
 
 - **Pilot one run first.** Read its `dsk show ID --log`. What it had to find out (how the check works, how to run a probe, where the tools live) will cost every later run the same turns: in one batch of 48 runs, 28 turns read the same check script and 64 wrote the same probe. Put those facts in `DSK.md`, or attach the file, and only then start the rest.
 - **Scripts read `--json`, not the text.** With `--json`, `dsk run`, `answer`, `reject`, `continue`, `show` and `wait` print each report as one JSON object on one line: `id`, `status`, `checks` (each `cmd` with its exit `code`), `passed_before`, `files`, `ignored`, `why`, `summary`. The wording of the text report can change; these keys do not.
-- **Every diff is still read.** `review` says that the check passed and nothing more. A script may sort a batch by status, but accept only what you have read with `dsk show ID --review`.
+- **Every diff is still read.** `review` means there is work to inspect. Rerun checks when `checks_stale` is true and inspect changes made since a stale reviewer verdict. A script may sort a batch by status, but accept only what you have read with `dsk show ID --review`.
 
 ## Keep a session while the work is related
 

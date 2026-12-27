@@ -16,7 +16,8 @@ class Build(unittest.TestCase):
         now = subprocess.run(["node", "--input-type=module", "-e",
                               f"import {{ sourceHash }} from {os.path.join(SCRIPTS, 'stamp.mjs')!r}; console.log(sourceHash({SCRIPTS!r}))"],
                              capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual(open(stamp).read().strip(), now, "skill/scripts/dist is older than the sources: run npm run build")
+        with open(stamp) as file:
+            self.assertEqual(file.read().strip(), now, "skill/scripts/dist is older than the sources: run npm run build")
 
 
 if __name__ == "__main__":

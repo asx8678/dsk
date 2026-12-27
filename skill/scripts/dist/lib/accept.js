@@ -2,11 +2,10 @@
 // in-place run per tree.
 const fs = process.getBuiltinModule('node:fs');
 const path = process.getBuiltinModule('node:path');
-import { Fail, G, STATE, dumps, flock, get, print, runSync, sha256 } from './base.js';
+import { Fail, G, STATE, dumps, encodeEscaped, flock, get, print, runSync, sha256 } from './base.js';
 import { chooseProfile, close, drive, resume, slurp } from './commands.js';
-import { git, scope, snapshot, tree } from './gates.js';
+import { changedPaths, git, numstat, scope, snapshot, tree } from './gates.js';
 import { matcher } from './glob.js';
-import { workerDiff } from './reports.js';
 /** Remove a session's worktree and branch. Best effort: either may already be gone. */
 export function removeWorktree(head) {
     for (const args of [['worktree', 'remove', '--force', head.workdir], ['branch', '-D', `dsk/${head.id}`]])
@@ -38,15 +37,31 @@ export function refuseIgnored(root, globs) {
     if (found.length)
         throw new Fail(`--allow ${found.join(', ')} names paths git ignores, and a worktree run cannot hand those in: dsk accept applies only what git tracks, and the worktree is then deleted. Run this task without --worktree`);
 }
+const APPLY = ['apply', '-p1', '--whitespace=nowarn'];
+/** Generate a patch with fixed prefixes independent of git's display settings. Ask apply which paths it
+ * parsed before changing anything: for example, stripping a component from src/f.txt could change f.txt. */
+function patchFor(root, before, after, files) {
+    const expected = new Set(files ?? changedPaths(root, before, after));
+    if (!expected.size)
+        return { patch: '', rows: [] };
+    const paths = files ? files.map((p) => ':(literal)' + p) : [];
+    const patch = git(root, ['diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
+        '--src-prefix=a/', '--dst-prefix=b/', before, after, '--', ...paths]);
+    const rows = numstat(git(root, [...APPLY, '--numstat', '-z'], { stdin: patch }));
+    const actual = new Set(rows.map((row) => row[2]));
+    if (actual.size !== expected.size || [...actual].some((p) => !expected.has(p)))
+        throw new Fail('the git patch targets different paths from the selected changes, nothing was applied');
+    return { patch, rows };
+}
 /** A worktree at `workdir`, on branch dsk/<id>, holding the main tree as it is now, uncommitted state and all. */
 export function makeWorktree(s, root, workdir) {
     if (runSync('git', ['-C', root, 'rev-parse', '--verify', '-q', 'HEAD']).code)
         throw new Fail('--worktree needs a commit to start from, and this repository has none: '
             + 'make a first commit (git add -A && git commit -m start), or run without --worktree');
-    const seed = git(root, ['diff', '--binary', 'HEAD', snapshot(root, path.join(s.dir, 'index.main'))]);
+    const { patch } = patchFor(root, 'HEAD', snapshot(root, path.join(s.dir, 'index.main')));
     git(root, ['worktree', 'add', '-q', '-b', `dsk/${s.id}`, workdir, 'HEAD']);
-    if (seed)
-        git(workdir, ['apply'], { stdin: seed });
+    if (patch)
+        git(workdir, APPLY, { stdin: patch });
 }
 /**
  * `dsk accept`: mark the work as reviewed. A worktree session's change is applied to the main tree as the worktree
@@ -56,44 +71,37 @@ export function cmdAccept(args, cfg) {
     const s = resume(args.id, 'accept');
     const st = s.last('state');
     const head = s.head;
-    let count = st.changed.length;
-    let now = null;
-    let applied = null;
     let saved = '';
     const late = [];
     if (head.worktree) {
         s.treeLock = treeLock(head.root);
-        let patch = workerDiff(s, ['--binary']);
+        const start = scope(s).start;
+        let now = st.end;
+        let files = st.changed.map((entry) => entry[2]);
         if (fs.existsSync(head.workdir) && fs.statSync(head.workdir).isDirectory() && get(st, 'end')) {
             // The lead can edit the worktree, with a gofmt or a one-line fix: apply the worktree as it stands.
             const allowed = matcher(scope(s).allow);
             now = tree(s);
-            const start = scope(s).start;
-            const worker = st.changed.map((entry) => entry[2]);
-            const differ = (a, b) => String(git(head.root, ['diff', '--name-only', '--no-renames', '-z', a, b])).split('\0').filter((p) => p);
+            const worker = new Set(files);
+            const current = changedPaths(head.root, start, now);
             // The lead's edits are what moved after the last stop, and what differs from the start without being the
             // worker's: an edit made between two rounds is already in the tree of the last stop.
-            const after = [...new Set([...differ(st.end, now),
-                    ...differ(start, now).filter((p) => !worker.includes(p))])];
+            const after = [...new Set([...changedPaths(head.root, st.end, now), ...current.filter((p) => !worker.has(p))])];
             const inside = after.filter((p) => allowed(p));
-            const outside = after.filter((p) => !allowed(p));
+            const outside = current.filter((p) => !allowed(p));
+            files = current.filter((p) => allowed(p));
             if (outside.length) { // not mine to apply, but it must not die with the worktree either
-                saved = String(git(head.root, ['diff', '--binary', start, now, '--',
-                    ...outside.map((p) => ':(literal)' + p)]));
+                saved = patchFor(head.root, start, now, outside).patch;
                 late.push(`late:    not applied, outside --allow: ${outside.join(', ')} (kept as ${path.join(s.dir, 'late.patch')})`);
             }
             if (inside.length) {
-                const files = [...new Set([...st.changed.map((entry) => entry[2]), ...inside])];
-                const paths = files.map((file) => ':(literal)' + file);
-                patch = git(head.root, ['diff', '--binary', start, now, '--', ...paths]);
-                applied = String(git(head.root, ['diff', '--numstat', '--no-renames', '-z', start, now, '--', ...paths]))
-                    .split('\0').filter((entry) => entry).map((entry) => entry.split('\t'));
                 late.unshift(`late:    included your edits in the worktree: ${inside.join(', ')}`);
             }
         }
+        const { patch, rows } = patchFor(head.root, start, now, files);
         try {
             if (patch)
-                git(head.root, ['apply'], { stdin: patch });
+                git(head.root, APPLY, { stdin: patch });
         }
         catch (e) { // git apply is all-or-nothing, so the main tree is untouched
             if (e instanceof Fail)
@@ -101,16 +109,16 @@ export function cmdAccept(args, cfg) {
             throw e;
         }
         if (saved) { // written only once nothing can fail any more, just before the worktree goes
-            fs.writeFileSync(path.join(s.dir, 'late.patch'), saved, 'utf8');
+            fs.writeFileSync(path.join(s.dir, 'late.patch'), encodeEscaped(saved));
         }
         removeWorktree(head);
-    }
-    if (applied !== null) { // close() copies the last state, which must say what was applied, not what the worker left
+        // close() copies the last state, which must say what was applied, including the lead's late edits.
         st.end = now;
-        st.changed = applied;
-        count = applied.length;
+        st.changed = rows;
+        delete st.late;
     }
     close(s, 'accepted');
+    const count = st.changed.length;
     const where = head.worktree ? 'applied to your working tree, uncommitted' : 'already in your working tree';
     print(`dsk ${s.id} · accepted · ${count} file${count === 1 ? '' : 's'} ${where}`);
     for (const line of late)
@@ -144,10 +152,14 @@ export async function cmdReject(args, cfg) {
     if (head.worktree)
         removeWorktree(head);
     else if (head.start) {
-        const patch = workerDiff(s, ['--binary']);
+        const st = s.last('state');
+        if (st.mixed?.length)
+            throw new Fail(`edits outside the worker's turns also changed ${st.mixed.join(', ')}, nothing was reverted. Review the changes by hand`);
+        const files = (st.changed ?? []).map((row) => row[2]);
+        const { patch } = patchFor(head.root, scope(s).start, st.end, files);
         try {
             if (patch)
-                git(head.root, ['apply', '-R'], { stdin: patch });
+                git(head.root, [...APPLY, '-R'], { stdin: patch });
         }
         catch (e) {
             if (e instanceof Fail)

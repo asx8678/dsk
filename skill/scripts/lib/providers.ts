@@ -2,7 +2,7 @@
 const fs = process.getBuiltinModule('node:fs')
 const path = process.getBuiltinModule('node:path')
 import { Fail, Interrupted, STATE, dumps, fixed, flock, get, has, print, pyJson, shlexQuote, shlexSplit, sleep, tokenHex, xdg, asciiEscaped, splitLines, type Args, type Cfg } from './base.ts'
-import { ALIASES, apiKey, claimSlot, plugin, pool, secret } from './config.ts'
+import { ALIASES, apiKey, claimSlot, missingEndpoint, plugin, pool, secret } from './config.ts'
 import { webTool } from './exec.ts'
 import { parse } from './reply.ts'
 import { Session } from './session.ts'
@@ -102,8 +102,13 @@ export function setKey(name: string, key: string): void {
     if (e?.code !== 'ENOENT') throw e
     lines = ['# API keys for dsk. Source this file from your shell profile, or leave it: dsk reads it as well.']
   }
-  const sets = (line: string): boolean => envWords(line).some((w) => w.startsWith(name + '='))
-  writeKept(file, [...lines.filter((line) => !sets(line)), `export ${name}=${shlexQuote(key)}`].join('\n') + '\n')
+  const kept = lines.filter((line) => {
+    const words = envWords(line)
+    if (!words.some((w) => w.startsWith(name + '='))) return true
+    if (words.length > 1) throw new Fail(`${file} sets ${name} with other variables. Put it on its own line before editing it.`)
+    return false
+  })
+  writeKept(file, [...kept, `export ${name}=${shlexQuote(key)}`].join('\n') + '\n')
 }
 
 /**
@@ -165,7 +170,7 @@ export function runningOn(name: string): string[] {
  */
 export function builtIn(cfg: Cfg, name: string): '' | 'dsk' | 'plugin' {
   const opts = plugin()
-  if (name === get(ALIASES, 'custom', 'custom') && opts.custom_base_url && opts.custom_model) return 'plugin'
+  if (name === get(ALIASES, 'custom', 'custom') && (opts.provider === 'custom' || (opts.custom_base_url && opts.custom_model))) return 'plugin'
   return Object.keys(DEFAULTS.profiles).some((n) => get(ALIASES, n, n) === name) ? 'dsk' : ''
 }
 
@@ -301,6 +306,10 @@ function addProvider(change: Change): number {
   const key = readKey(args)
   if (key === null) throw new Fail('provider add needs the API key on standard input, with --key-stdin')
   const key_env = 'DSK_' + name.toUpperCase().replace(/[^A-Z0-9]/g, '_') + '_API_KEY'
+  // Dashes and underscores map to the same variable. Only a hand-written profile may share one.
+  if (cfg.search.key_env === key_env || Object.values(cfg.profiles).some((p) => p.key_env === key_env)) {
+    throw new Fail(`${name} would replace ${key_env}, which is already in use. Pick another provider name.`)
+  }
   setKey(key_env, key)  // the key first: a profile that names a key never written would fail every run
   profiles[name] = { "base_url": stripSlash(args.url), "key_env": key_env, "model": args.model,
                      "compact_at": 24000, "extra": {} }
@@ -325,6 +334,9 @@ function renameProvider(change: Change): number {
     throw new Fail(`there is already a provider named ${next}`)
   }
   const renamed = renamedOf(user)
+  if (has(renamed, next) && renamed[next] !== name) {
+    throw new Fail(`${next} was the name of the provider now called ${renamed[next]}; pick another name`)
+  }
   const moved: Record<string, any> = {}
   for (const [old, was] of Object.entries(renamed)) {
     if (old !== next) moved[old] = was === name ? next : was
@@ -547,6 +559,12 @@ export async function cmdDoctor(args: Args, cfg: Cfg): Promise<number> {
     const counts = Boolean(args.profile) || cfg.route.includes(name)
     profileOk = true
     print(`dsk doctor · ${name} · ${profile.base_url} · ${profile.model}` + (counts ? '' : ' · not on the route'))
+    const missing = missingEndpoint(profile)
+    if (missing) {
+      print(`setup:    ${name} still needs its ${missing}`)
+      healthy = healthy && !counts
+      continue
+    }
     if (!secret(profile.key_env)) {
       profileOk = false
       print(`key:      ${profile.key_env} is not set`)

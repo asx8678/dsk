@@ -183,6 +183,16 @@ function sendPending(s, cfg, extra) {
 function roundTokens(s) {
     return s.since('round', 'usage').reduce((sum, u) => sum + u.prompt + u.out, 0);
 }
+/** A second look can reuse only a complete passing batch on the same Git snapshot. */
+function checksPassed(s, end) {
+    const expected = scope(s).checks;
+    if (!expected?.length)
+        return true;
+    const checked = s.last('round', 'checks');
+    return checked?.t === 'checks' && checked.results.length === expected.length
+        && checked.results.every(([cmd, code], i) => cmd === expected[i] && code === 0)
+        && !!checked.tree && checked.tree === (end ?? tree(s));
+}
 /** Halt at a bad stop, with the checks run first when the worker changed files and they are configured. */
 async function badStop(s, cfg, env, status, info = {}) {
     // A second look that ends here without changing anything leaves the hand-in that passed its checks a turn
@@ -190,7 +200,7 @@ async function badStop(s, cfg, env, status, info = {}) {
     // Not after the reviewer sent findings back: then the hand-in has defects that nobody has answered.
     const look = (s.of('round').length && !s.since('round', 'reviewer').length)
         ? (s.since('round', 'recheck')[0] ?? null) : null;
-    if (look && get(look, 'tree') && look.tree === tree(s)) {
+    if (look && get(look, 'tree') && checksPassed(s, look.tree) && look.tree === tree(s)) {
         const handed = [...s.of('ledger')].reverse().find((r) => r.turn === look.turn && r.fn === 'done');
         return halt(s, undefined, { summary: handed.arg, open: handed.open,
             why: `${info.why} during the second look, which changed nothing` });
@@ -241,12 +251,23 @@ function notesFor(s, seen, turn, reply, before, acts, stop) {
 }
 /**
  * After done(): the checks, then the second look, then the reviewer. The text of the first that sends the hand-in
- * back to the worker, or '' when it stands. A confirmed hand-in ran and passed its checks a turn ago, and nothing
- * moved since: only the reviewer, if any, is still to come.
+ * back to the worker, or '' when it stands. A matching reply confirms the script. It can only confirm the
+ * checks too if the tree they passed on has stayed the same through the second look and the review.
  */
 async function handedIn(s, cfg, env, turn, stop, confirms, over) {
-    const problem = confirms ? '' : (await gates(s, cfg, env)) || secondLook(s, cfg, turn, over());
-    return problem || (await independentReview(s, cfg, turn, over(), stop));
+    if (!confirms || !checksPassed(s)) {
+        const problem = (await gates(s, cfg, env)) || secondLook(s, cfg, turn, over());
+        if (problem)
+            return problem;
+    }
+    const prior = s.last('reviewer');
+    const findings = await independentReview(s, cfg, turn, over(), stop);
+    if (findings)
+        return findings;
+    const review = s.last('reviewer');
+    if (review !== prior && review?.tree && !checksPassed(s))
+        return await gates(s, cfg, env);
+    return '';
 }
 /** Why a run is stuck, in the words the report gives the lead. */
 function stuckWhy(t, alternates) {
@@ -286,8 +307,9 @@ export async function loop(s, cfg, extra = "") {
         const nowSaid = said(reply);
         const asked = s.last('recheck');
         // The second look says that the same script once more is a fine answer: it confirms the hand-in, so it is
-        // no repeat. Nothing is run twice: the script ran and its checks passed a turn ago, and nothing moved since.
-        const confirms = Boolean(asked) && !has(asked, 'skipped') && asked.turn === turn - 1 && equal(nowSaid, previous);
+        // no repeat. Never replay the writer. handedIn() checks the snapshot before reusing the verdict.
+        const confirms = finish !== 'length' && finish !== 'time' && Boolean(asked) && !has(asked, 'skipped')
+            && asked.turn === turn - 1 && equal(nowSaid, previous);
         // Alternating between two scripts gets a worker no further than repeating one, so both count the same way.
         const alternates = saidHere.length >= 3 && equal(nowSaid, saidHere[saidHere.length - 2])
             && equal(saidHere[saidHere.length - 1], saidHere[saidHere.length - 3])

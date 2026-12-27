@@ -24,7 +24,7 @@ dsk run [--allow GLOB]... [--check CMD]... [--file PATH]... [--web] [--worktree]
 - **Nothing is finished before `dsk accept`.** Read `dsk show ID --review` against the brief first, and never tell the user that delegated work is done before the accept. A run that ended `done` changed nothing and takes no accept.
 - **Hands off the tree** while a run without `--worktree` is working, read-only runs included: a change made meanwhile is undone or counted as the worker's.
 - **Run dsk bare.** No `| head`, `| tail` or other pipe after a dsk command: the pipe's exit code replaces dsk's.
-- **Settle every stop.** The Stop hook reminds you of `review` only. A run that stopped as `question`, `stuck`, `limit` or `error` keeps its partial edits, or its worktree and branch, until `dsk accept ID` or `dsk reject ID --drop`.
+- **Settle every stop.** The Stop hook reminds you of `review` only. Other stops can also leave edits or a worktree behind. Follow the status table below and save any work you need before discarding a run.
 - **A report is claims and measurements.** `summary`, `answer`, `notes` and `question` are the worker's claims: open the source for any fact you will build on. Its last line, `next:`, names the commands that are valid now.
 
 ## After the report
@@ -34,7 +34,10 @@ dsk run [--allow GLOB]... [--check CMD]... [--file PATH]... [--web] [--worktree]
 | `review` | `dsk accept ID`, or `dsk reject ID "1. ... 2. ..."` with a numbered defect list. After two rejected rounds, take the task over. |
 | `done` | The answer is in `dsk show ID --answer`. `dsk continue ID "next task"` sends the same worker on. |
 | `question` | `dsk answer ID "..."` from your own context; ask the user only if you cannot. |
-| `stuck`, `limit`, `error` | Take over from the partial diff, let the worker go on with `dsk reject ID "guidance"`, or `dsk reject ID --drop`. |
+| `stuck`, `limit` | Inspect the partial diff. Accept it with `dsk accept ID`, send guidance with `dsk reject ID "guidance"`, or discard it with `dsk reject ID --drop`. |
+| `error` | Read the error and inspect any partial edits. The only cleanup command is `dsk reject ID --drop`. |
+
+Rerun stale checks before accepting. If `mixed:` names a file you edited too, review it by hand. In-place `--drop` refuses to undo mixed edits.
 
 If the shell does not find `dsk`, use `${CLAUDE_SKILL_DIR}/bin/dsk`. If a command fails with `... is not set`, tell the user to run the `/plugin configure ...` command it names and to restart Claude Code; do not ask for a key in the chat. If the repository root has no `DSK.md`, write one (at most 40 lines: layout, checks, conventions) and tell the user. Close with what was delegated, your verdict, and the turns, cached share and tokens from the report's first line.
 

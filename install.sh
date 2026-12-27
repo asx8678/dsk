@@ -54,7 +54,7 @@ local|dev)
 esac
 
 case "$mode" in
-dev) ;;   # a link needs nothing from Claude Code, which picks it up at the next session
+dev|uninstall) ;;   # linking and removing a checkout work without Claude Code
 *)
     if ! command -v claude >/dev/null 2>&1; then
         echo "install.sh: the claude command is not on your PATH. Install Claude Code first: https://claude.com/claude-code" >&2
@@ -77,7 +77,7 @@ python_ok() {   # is there a Python 3.13 or newer under a name dsk accepts, and 
 }
 
 case "$mode" in
-uninstall) ;;   # uninstall reads no lists, so it needs no Python
+uninstall) ;;   # removal works without the worker's runtimes
 *)
     if ! python_ok; then
         echo "install.sh: dsk needs Python 3.13 or newer, as python3, python3.13, python3.14 or python3.15, for the worker's scripts, and there is none on your PATH. Install Python first: https://www.python.org/downloads/" >&2
@@ -150,16 +150,14 @@ dsk_folder() {   # is $1 a real folder holding a copy of the dsk plugin?
 }
 
 check_skills_folder() {   # stop, before anything is changed, unless ~/.claude/skills/dsk is ours or absent
-    if [ -L "$skill" ]; then
-        return 0
-    fi
-    if [ -e "$skill" ] && ! dsk_folder "$skill"; then
+    if { [ -L "$skill" ] || [ -e "$skill" ]; } && ! dsk_folder "$skill"; then
         echo "install.sh: $skill exists and is not dsk. Move it away and rerun." >&2
         exit 1
     fi
 }
 
-remove_dev() {   # remove the other form of the plugin, so that it loads once; the plugin is installed by now
+remove_dev() {   # a link alone, including a broken one, is no evidence that it belongs to dsk
+    dsk_folder "$skill" || return 0
     if [ -L "$skill" ]; then
         rm "$skill"
         echo "removed: $skill (the --dev link)"
@@ -172,7 +170,7 @@ remove_dev() {   # remove the other form of the plugin, so that it loads once; t
 is_ours() {   # is $1 a dsk command install.sh wrote: its file, or the link to scripts/dsk.py the first versions made?
     if [ -L "$1" ]; then   # any other link is the user's own, to another dsk or to a tool that shares the name
         case "$(readlink "$1")" in
-            */scripts/dsk.py) return 0 ;;
+            "$skill/scripts/dsk.py"|"$claude"/plugins/cache/asx8678/dsk/*/scripts/dsk.py) return 0 ;;
         esac
         return 1
     fi
@@ -259,7 +257,7 @@ link_checkout() {   # --dev: link this checkout, and only then drop the form tha
         echo "install.sh: $skill could not be linked, so dsk is not installed now; run ./install.sh --dev again." >&2
         exit 1
     }
-    rm -f "$claude/agents/dsk-reviewer.md"   # an earlier install put the reviewer here; it is part of the plugin now, as dsk:reviewer
+    [ -L "$claude/agents/dsk-reviewer.md" ] || rm -f "$claude/agents/dsk-reviewer.md"  # an earlier install put the reviewer here
     if command -v claude >/dev/null 2>&1 && is_installed "$id"; then
         claude plugin uninstall "$id" --keep-data || {
             echo "install.sh: dsk@asx8678 could not be uninstalled, so dsk is installed twice now; run ./install.sh --dev again, or uninstall it in Claude Code." >&2
@@ -268,16 +266,30 @@ link_checkout() {   # --dev: link this checkout, and only then drop the form tha
     fi
 }
 
-uninstall() {   # remove every form of dsk, asking claude to do its part and ignoring what it says
-    claude plugin uninstall "$id" --keep-data >/dev/null 2>&1 || true
-    claude plugin marketplace remove "$marketplace" >/dev/null 2>&1 || true
-    if [ -L "$skill" ]; then
-        rm "$skill"
-        echo "removed: $skill"
-    elif [ -e "$skill" ] && dsk_folder "$skill"; then
-        rm -rf "$skill"
-        echo "removed: $skill"
+uninstall() {
+    if command -v claude >/dev/null 2>&1; then
+        # An absent plugin or marketplace also returns failure. Accept only Claude's specific absence codes.
+        if ! result=$(claude plugin uninstall "$id" --keep-data --json 2>/dev/null); then
+            if ! printf '%s\n' "$result" | grep -Eq '"failureCode"[[:space:]]*:[[:space:]]*"not_installed(_at_scope)?"'; then
+                echo "install.sh: could not uninstall $id. Check claude plugin list and retry." >&2
+                exit 1
+            fi
+        fi
+        # Removing a marketplace also uninstalls its remaining plugins, including copies in projects.
+        listed=$(claude plugin list --json)
+        if printf '%s\n' "$listed" | grep -Eq '"id"[[:space:]]*:[[:space:]]*"[^"]+@asx8678"'; then
+            echo "dsk:    kept $marketplace because another install still uses it"
+        elif ! result=$(claude plugin marketplace remove "$marketplace" --json 2>/dev/null); then
+            if ! printf '%s\n' "$result" | grep -Eq '"failureCode"[[:space:]]*:[[:space:]]*"not_configured"'; then
+                echo "install.sh: could not remove the $marketplace marketplace. Check claude plugin marketplace list and retry." >&2
+                exit 1
+            fi
+        fi
+    else
+        echo "install.sh: claude is not on PATH. Registered plugins and marketplaces cannot be checked or removed." >&2
+        dsk_folder "$skill" || exit 1
     fi
+    remove_dev
     remove_command
     echo "dsk:    $HOME/.config/dsk and $HOME/.local/state/dsk are kept"
 }

@@ -461,6 +461,43 @@ test('a dsk run row names the brief and shows its job while it runs', async ($, 
   await done.unmount()
 })
 
+test('a run row uses only a unique job of this session until the report names its id', async ($, on) => {
+  const ours = { ...RUNNING, created: 159, active: 160 }
+  const other = { ...ours, id: 'ffff', owner: 'another-session', created: 158 }
+  const { clock, world } = await start($, on, [other, ours])
+  const command = 'dsk run "Write apps/todo/ with tests"'
+  const row = toolRow('same', command, { isRunning: true })
+  const first = await $.ui.mount(row)
+  expect((await rowsOf(first)).join('\n')).toContain('ed3f')
+  await first.unmount()
+
+  await $.tool.call({ tool: 'Bash', command, tool_use_id: 'same' })
+  world.jobs = [ours, other]
+  await clock.advance(2000)
+  const timed = await $.ui.mount(row)
+  expect((await rowsOf(timed)).join('\n')).toContain('ed3f')
+  await timed.unmount()
+
+  world.jobs = [ours, { ...ours, id: 'aaaa' }]
+  await clock.advance(2000)
+  const ambiguous = await $.ui.mount(row)
+  expect(await rowsOf(ambiguous)).toEqual(['Bash(dsk run: Write apps/todo/ with tests)'])
+  await ambiguous.unmount()
+  const named = await $.ui.mount(toolRow('same', command, { isRunning: true, output: { stdout: 'dsk aaaa · running' } }))
+  expect((await rowsOf(named)).join('\n')).toContain('aaaa')
+  await named.unmount()
+})
+
+test('a continued job shows the time since this round started', async ($, on) => {
+  await start($, on, [{ ...RUNNING, created: 1, round_started: 150, active: 155 }])
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await rowsOf(band))[0]).toContain('1 worker (10s')
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await rowsOf(pane)).join('\n')).toContain('ed3f · coralbricks · 10s')
+  await pane.unmount()
+})
+
 test('a run sent to the background keeps its line, and says how it stopped', async ($, on) => {
   const { clock, world } = await start($, on, [RUNNING])
   const row = toolRow('toolu_5', 'dsk run --worktree "Write apps/todo/ with tests"', {
@@ -539,6 +576,56 @@ test('a dsk report is drawn as a card, and a packet diff as a diff', async ($, o
     '  ⎿  ✔ accepted · 1 file already in your working tree · 1c41',
   ])
   await accepted.unmount()
+})
+
+test('review warnings, findings and file notices never swallow a check or one another', async ($, on) => {
+  await start($, on, [])
+  const evidence = [
+    'sandbox: off for this run',
+    'checks:  true → 0; pytest → 1',
+    'caution: true passed before the change',
+    'recheck: skipped: no turn left',
+    'review:  call 1: 2 major in 1 s',
+    'finding: R1-F1 major a.py:1',
+    'finding: R1-F2 major b.py:2',
+    'mixed:   a.py',
+    'late:    first.txt',
+    'late:    second.txt',
+    'ignored: build.txt',
+    'spent:   read 1',
+    'last:    task incomplete',
+  ]
+  const packet = ['dsk 1234 · limit · a · 1 turn · in 1.0k · out 0.1k', ...evidence].join('\n')
+  for (const surface of SURFACES) {
+    const card = await $.ui.mount({ ...result('warnings', packet), surface })
+    const rows = await rowsOf(card)
+    expect(rows).toContain('✔ true')
+    expect(rows).toContain('✘ pytest → 1')
+    for (const line of evidence.filter(line => !line.startsWith('checks:'))) {
+      expect(rows).toContain(line.replace(/:\s+/, ': '))
+    }
+    await card.unmount()
+  }
+  const skipped = await $.ui.mount(result('skipped', 'dsk 1234 · limit\nchecks:  not run: the worker changed no files'))
+  expect(await rowsOf(skipped)).toContain('checks: not run: the worker changed no files')
+  await skipped.unmount()
+})
+
+test('a review card shows a Git-quoted path even when the patch itself contains a header', async ($, on) => {
+  await start($, on, [])
+  const packet = [
+    'dsk 1234 · review',
+    'diff --git "a/my\\tpath.txt" "b/my\\tpath.txt"',
+    '--- "a/my\\tpath.txt"',
+    '+++ "b/my\\tpath.txt"',
+    '@@ -1 +1 @@',
+    '-old line',
+    '+++ b/another.txt',
+  ].join('\n')
+  const card = await $.ui.mount(result('quoted', packet))
+  expect(await rowsOf(card)).toContain('my\\tpath.txt +1 -1')
+  expect((await card.find({ type: 'Code' }))?.text).toContain('+++ b/another.txt')
+  await card.unmount()
 })
 
 test('a long diff is cut to whole lines that still parse, and says what it left out', async ($, on) => {

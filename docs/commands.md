@@ -24,7 +24,7 @@ dsk continue ID "task"     send the next task into a session that is done or acc
 dsk status [--hook]        this project's open sessions; --hook is the Claude Code Stop hook
 dsk wait [ID ...]          block until those sessions (default: yours in this project, running or just started) have stopped,
         [--timeout SECONDS]    printing each report as it comes; exit 124 when the time is up
-dsk status --json          the last day's sessions on any project, as JSON, for a display to poll
+dsk status --json          running jobs and jobs active in the past 24 hours across projects
 dsk stats [ID ...]         what sessions measured: outcomes, where the turns went, tokens, time, per profile
         [--days 7] [--project] [--sessions] [--json]
 dsk prune [--days N]       delete the settled sessions (accepted, dropped, done) nothing was written to for N days
@@ -57,4 +57,8 @@ next:    dsk show 7f3a --review | dsk accept 7f3a | dsk reject 7f3a "defects"
 
 ## JSON
 
-With `--json`, `run`, `answer`, `reject`, `continue`, `show` and `wait` print one JSON object per report on stdout and nothing else there; an error is `{"error": "..."}`. The object holds what `status --json` gives for a job (see [Progress](internals.md#progress)) and the rest of the report: `left` (the profiles the session moved away from), `summary`, `answer`, `question`, `error`, `why`, `open`, `notes`, `checks` (a list of `{"cmd", "code"}`), `checked`, `passed_before`, `recheck` and `reviewer` (null unless the round had one; see [Second look and reviewer](internals.md#second-look-and-reviewer)), `files` (a list of `{"path", "added", "deleted"}`), `reverted`, `ignored` (the paths git ignores that the worker wrote with `write` or `edit`), `workdir`, `context` (`used`, `limit`, `compactions`) and `next`. A program should read this and not the text, whose wording may change. The line `dsk ID · running · profile` that a run prints first goes to stderr in both forms.
+With `--json`, `run`, `answer`, `reject`, `continue`, `show` and `wait` print one JSON object per report on stdout and nothing else there; an error is `{"error": "..."}`. The object holds what `status --json` gives for a job (see [Progress](internals.md#progress)) and the rest of the report: `left` (the profiles the session moved away from), `summary`, `answer`, `question`, `error`, `why`, `open`, `notes`, `checks` (a list of `{"cmd", "code"}`), `checked`, `checks_stale`, `passed_before`, `recheck` and `reviewer` (null unless the round had one; see [Second look and reviewer](internals.md#second-look-and-reviewer)), `files` (a list of `{"path", "added", "deleted"}`), `reverted`, `mixed`, `late`, `ignored` (the paths git ignores that the worker wrote with `write` or `edit`), `workdir`, `context` (`used`, `limit`, `compactions`) and `next`. Programs should read the JSON fields. The text may change.
+
+Checks describe the current round. `checks_stale` means files changed since checks began. Old passes are omitted, and failures remain visible. `reviewer.stale` marks a verdict on an older snapshot. `mixed` identifies worker paths also edited outside worker turns. `late` identifies other worktree edits. Web answers include `cited`, `search_only` and `unverified`. The last two list URLs.
+
+The line `dsk ID · running · profile` that a run prints first goes to stderr in both forms.
